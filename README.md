@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)]()
 [![Status](https://img.shields.io/badge/status-Early%20Demonstration%20Release-orange)]()
-[![Version](https://img.shields.io/badge/version-1.0.2-blue)]()
+[![Version](https://img.shields.io/badge/version-1.0.3-blue)]()
 
 ---
 
@@ -686,11 +686,13 @@ If you use PlantOmicsGwas in your research, please cite the accompanying manuscr
 
 ```bibtex
 @software{plantomicsgwas,
-  author    = {Yassin, Ahmed and Khan, Falak Sher},
+  author    = {Yassin, Ahmed and Khan, Falak Sher, YE, Wenxiu},
   title     = {PlantOmicsGwas: An Integrated GWAS, Genomic Prediction, and Pangenome-Based Association Pipeline for Plant Genomes},
   year      = {2026},
   publisher = {Ye-Lab, Peking University Institute of Advanced Agricultural Sciences (PKU-IAAS)},
-  url       = {https://github.com/AHMEDY3DGENOME/PlantOmicsGWAS}
+  manuscript       = {https://www.biorxiv.org/content/10.64898/2026.08.16.745120v1}
+  github url       = {https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1}
+  Pypi url         = {https://pypi.org/project/PlantOmicsGwas/}
 }
 ```
 
