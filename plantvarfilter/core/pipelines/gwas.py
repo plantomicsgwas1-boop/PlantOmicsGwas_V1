@@ -1,227 +1,388 @@
 """
 PlantOmicsGWAS Core Pipeline - GWAS
 
-Stable wrapper for the existing GWAS CLI.
+Workflow wrappers for the existing PlantOmicsGWAS GWAS CLI.
 
-Supports two entry points:
+The workflow-level GWAS steps consume an explicit PLINK BED/BIM/FAM prefix.
+VCF input must first pass through the dedicated `vcf_to_plink` workflow step.
+
+Supported workflow entry point:
 - PLINK BED prefix: --bed
-- VCF / VCF.GZ: --vcf
 """
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 from plantvarfilter.core.context import PipelineContext
 from plantvarfilter.core.step import PipelineStep
 
 
+GWAS_ALGORITHMS = {
+    "FaST-LMM",
+    "Linear regression",
+    "RandomForest",
+    "XGBoost",
+    "Ridge",
+    "GLM-PLINK2",
+    "SAIGE",
+}
+
+
+class GWASWrapperError(RuntimeError):
+    """Raised when the workflow GWAS wrapper cannot complete safely."""
+
+
+def _require_nonempty_file(path: Path, label: str) -> str:
+    path = path.expanduser().resolve()
+
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+
+    if path.stat().st_size <= 0:
+        raise ValueError(f"{label} is empty: {path}")
+
+    return str(path)
+
+
+def _get_phenotype(context: PipelineContext) -> str:
+    phenotype = (
+        context.get_input("phenotype_file")
+        or context.get_input("phenotype")
+        or context.get_input("pheno")
+    )
+
+    if not phenotype:
+        raise ValueError("Missing required input: phenotype_file")
+
+    return _require_nonempty_file(
+        Path(str(phenotype)),
+        "Phenotype file",
+    )
+
+
+def _get_covariates(context: PipelineContext) -> Optional[str]:
+    covariates = (
+        context.get_input("covariates_file")
+        or context.get_input("covariates")
+        or context.get_input("covar")
+    )
+
+    if not covariates:
+        return None
+
+    return _require_nonempty_file(
+        Path(str(covariates)),
+        "Covariates file",
+    )
+
+
+def _get_kinship(context: PipelineContext) -> Optional[str]:
+    kinship = context.get_input("kinship_file")
+
+    if not kinship:
+        section = context.config.get("gwas", {})
+
+        if section is None:
+            section = {}
+
+        if not isinstance(section, dict):
+            raise ValueError(
+                "Configuration section 'gwas' must be a mapping."
+            )
+
+        kinship = section.get("kinship_file")
+
+    if not kinship:
+        return None
+
+    return _require_nonempty_file(
+        Path(str(kinship)),
+        "Kinship file",
+    )
+
+
+def _get_plink_prefix(context: PipelineContext) -> str:
+    prefix = (
+        context.get_input("plink_prefix")
+        or context.get_input("bed_prefix")
+    )
+
+    if not prefix:
+        raise ValueError(
+            "Missing required input: plink_prefix. "
+            "GWAS workflow steps require PLINK BED/BIM/FAM input. "
+            "If starting from VCF, enable/run the vcf_to_plink step first."
+        )
+
+    prefix = str(Path(str(prefix)).expanduser())
+
+    lower = prefix.lower()
+
+    if lower.endswith(".bed"):
+        prefix = prefix[:-4]
+    elif lower.endswith(".bim"):
+        prefix = prefix[:-4]
+    elif lower.endswith(".fam"):
+        prefix = prefix[:-4]
+
+    prefix_path = Path(prefix).expanduser().resolve()
+
+    bed = Path(f"{prefix_path}.bed")
+    bim = Path(f"{prefix_path}.bim")
+    fam = Path(f"{prefix_path}.fam")
+
+    missing = []
+
+    for path in (bed, bim, fam):
+        if not path.is_file():
+            missing.append(f"missing: {path}")
+        elif path.stat().st_size <= 0:
+            missing.append(f"empty: {path}")
+
+    if missing:
+        raise FileNotFoundError(
+            "Invalid PLINK binary dataset: " + "; ".join(missing)
+        )
+
+    return str(prefix_path)
+
+
+def _get_method(context: PipelineContext) -> str:
+    section = context.config.get("gwas", {})
+
+    if section is None:
+        section = {}
+
+    if not isinstance(section, dict):
+        raise ValueError(
+            "Configuration section 'gwas' must be a mapping."
+        )
+
+    method = context.get_input("method")
+
+    if method is None:
+        method = section.get("method")
+
+    if method is None:
+        method = context.get_tool("gwas_method")
+
+    if method is None:
+        method = "FaST-LMM"
+
+    method = str(method).strip()
+
+    if method not in GWAS_ALGORITHMS:
+        raise ValueError(
+            f"Unsupported GWAS method: {method}. "
+            f"Supported methods: {', '.join(sorted(GWAS_ALGORITHMS))}"
+        )
+
+    return method
+
+
+def _run_command(cmd: list[str]) -> str:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+
+    output = proc.stdout or ""
+
+    if output:
+        print(output)
+
+    if proc.returncode != 0:
+        message = (
+            output.strip()
+            or f"Command failed with exit code {proc.returncode}."
+        )
+
+        raise GWASWrapperError(message)
+
+    return output
+
+
 class GWASStep(PipelineStep):
     step_id = "gwas"
     name = "GWAS Analysis"
-    description = "Run genome-wide association analysis."
-
-    def _get_phenotype(self, context: PipelineContext) -> str:
-        phenotype = (
-            context.get_input("phenotype_file")
-            or context.get_input("phenotype")
-            or context.get_input("pheno")
-        )
-
-        if not phenotype:
-            raise ValueError("Missing required input: phenotype_file")
-
-        if not Path(phenotype).exists():
-            raise FileNotFoundError(f"Phenotype file not found: {phenotype}")
-
-        return str(phenotype)
-
-    def _build_input_args(self, context: PipelineContext) -> list[str]:
-        plink_prefix = (
-            context.get_input("plink_prefix")
-            or context.get_input("bed_prefix")
-        )
-
-        if plink_prefix:
-            bed_path = Path(str(plink_prefix) + ".bed")
-            bim_path = Path(str(plink_prefix) + ".bim")
-            fam_path = Path(str(plink_prefix) + ".fam")
-
-            missing = [
-                str(path)
-                for path in (bed_path, bim_path, fam_path)
-                if not path.exists()
-            ]
-
-            if missing:
-                raise FileNotFoundError(
-                    "Missing PLINK files: " + ", ".join(missing)
-                )
-
-            return ["--bed", str(plink_prefix)]
-
-        vcf = (
-            context.get_input("filtered_vcf")
-            or context.get_input("vcf")
-            or str(context.output_dir / "variants" / "filtered_variants.vcf.gz")
-        )
-
-        if not Path(vcf).exists():
-            raise FileNotFoundError(f"VCF file not found: {vcf}")
-
-        return ["--vcf", str(vcf)]
+    description = (
+        "Run single-trait GWAS from an explicit PLINK BED/BIM/FAM dataset."
+    )
+    version = "1.1"
 
     def execute(self, context: PipelineContext) -> None:
-        phenotype = self._get_phenotype(context)
+        plink_prefix = _get_plink_prefix(context)
+        phenotype = _get_phenotype(context)
+        covariates = _get_covariates(context)
+        kinship = _get_kinship(context)
+        method = _get_method(context)
 
-        out_dir = context.output_dir / "gwas"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = (
+            Path(context.output_dir).expanduser().resolve()
+            / "gwas"
+        )
 
-        method = (
-            context.config.get("gwas", {}).get("method")
-            or context.get_tool("gwas_method")
-            or "FaST-LMM"
+        out_dir.mkdir(
+            parents=True,
+            exist_ok=True,
         )
 
         cmd = [
             "plantomicsgwas",
             "gwas",
-            *self._build_input_args(context),
+            "--bed",
+            plink_prefix,
             "--pheno",
-            str(phenotype),
+            phenotype,
             "--algo",
-            str(method),
+            method,
             "--out",
             str(out_dir),
         ]
 
-        covariates = (
-            context.get_input("covariates_file")
-            or context.get_input("covar")
-        )
-
         if covariates:
-            if not Path(covariates).exists():
-                raise FileNotFoundError(f"Covariates file not found: {covariates}")
-            cmd.extend(["--covar", str(covariates)])
+            cmd.extend(
+                [
+                    "--cov",
+                    covariates,
+                ]
+            )
+
+        if kinship:
+            cmd.extend(
+                [
+                    "--kinship",
+                    kinship,
+                ]
+            )
 
         self.result.command = cmd
 
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
+        _run_command(cmd)
+
+        results_path = (
+            out_dir
+            / "gwas_results.csv"
         )
 
-        if proc.stdout:
-            print(proc.stdout)
+        if (
+            not results_path.is_file()
+            or results_path.stat().st_size <= 0
+        ):
+            raise GWASWrapperError(
+                "GWAS command completed without producing a non-empty "
+                f"results file: {results_path}"
+            )
 
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stdout)
+        self.add_output(
+            "gwas_dir",
+            str(out_dir),
+        )
 
-        self.add_output("gwas_dir", str(out_dir))
-        self.add_output("gwas_results", str(out_dir / "gwas_results.csv"))
-        self.add_output("manhattan_plot", str(out_dir / "manhattan_plot.png"))
-        self.add_output("qq_plot", str(out_dir / "qq_plot.png"))
+        self.add_output(
+            "gwas_results",
+            str(results_path.resolve()),
+        )
 
-        self.result.message = "GWAS analysis completed successfully."
+        # Historical CLI filename is intentionally preserved.
+        # Workflow output key remains correctly spelled.
+        manhattan_path = (
+            out_dir
+            / "manhatten_plot.png"
+        )
+
+        qq_path = (
+            out_dir
+            / "qq_plot.png"
+        )
+
+        if (
+            manhattan_path.is_file()
+            and manhattan_path.stat().st_size > 0
+        ):
+            self.add_output(
+                "manhattan_plot",
+                str(manhattan_path.resolve()),
+            )
+
+        if (
+            qq_path.is_file()
+            and qq_path.stat().st_size > 0
+        ):
+            self.add_output(
+                "qq_plot",
+                str(qq_path.resolve()),
+            )
+
+        self.result.message = (
+            f"GWAS analysis completed successfully using {method}."
+        )
 
 
 class BatchGWASStep(PipelineStep):
     step_id = "batch_gwas"
     name = "Batch GWAS"
-    description = "Run GWAS across multiple traits."
-
-    def _build_input_args(self, context: PipelineContext) -> list[str]:
-        plink_prefix = (
-            context.get_input("plink_prefix")
-            or context.get_input("bed_prefix")
-        )
-
-        if plink_prefix:
-            bed_path = Path(str(plink_prefix) + ".bed")
-            bim_path = Path(str(plink_prefix) + ".bim")
-            fam_path = Path(str(plink_prefix) + ".fam")
-
-            missing = [
-                str(path)
-                for path in (bed_path, bim_path, fam_path)
-                if not path.exists()
-            ]
-
-            if missing:
-                raise FileNotFoundError(
-                    "Missing PLINK files: " + ", ".join(missing)
-                )
-
-            return ["--bed", str(plink_prefix)]
-
-        vcf = (
-            context.get_input("filtered_vcf")
-            or context.get_input("vcf")
-            or str(context.output_dir / "variants" / "filtered_variants.vcf.gz")
-        )
-
-        if not Path(vcf).exists():
-            raise FileNotFoundError(f"VCF file not found: {vcf}")
-
-        return ["--vcf", str(vcf)]
+    description = (
+        "Run GWAS across multiple phenotype traits from "
+        "PLINK BED/BIM/FAM input."
+    )
+    version = "1.1"
 
     def execute(self, context: PipelineContext) -> None:
-        phenotype = (
-            context.get_input("phenotype_file")
-            or context.get_input("phenotype")
-            or context.get_input("pheno")
+        plink_prefix = _get_plink_prefix(context)
+        phenotype = _get_phenotype(context)
+        covariates = _get_covariates(context)
+        method = _get_method(context)
+
+        out_dir = (
+            Path(context.output_dir).expanduser().resolve()
+            / "batch_gwas"
         )
 
-        if not phenotype:
-            raise ValueError("Missing required input: phenotype_file")
-
-        if not Path(phenotype).exists():
-            raise FileNotFoundError(f"Phenotype file not found: {phenotype}")
-
-        out_dir = context.output_dir / "batch_gwas"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
 
         cmd = [
             "plantomicsgwas",
             "batch-gwas",
-            *self._build_input_args(context),
+            "--bed",
+            plink_prefix,
             "--pheno",
-            str(phenotype),
+            phenotype,
+            "--algo",
+            method,
             "--out",
             str(out_dir),
         ]
 
-        covariates = (
-            context.get_input("covariates_file")
-            or context.get_input("covar")
-        )
-
         if covariates:
-            if not Path(covariates).exists():
-                raise FileNotFoundError(f"Covariates file not found: {covariates}")
-            cmd.extend(["--covar", str(covariates)])
+            cmd.extend(
+                [
+                    "--cov",
+                    covariates,
+                ]
+            )
 
         self.result.command = cmd
 
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
+        _run_command(cmd)
+
+        self.add_output(
+            "batch_gwas_dir",
+            str(out_dir),
         )
 
-        if proc.stdout:
-            print(proc.stdout)
-
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stdout)
-
-        self.add_output("batch_gwas_dir", str(out_dir))
-        self.result.message = "Batch GWAS completed successfully."
+        self.result.message = (
+            f"Batch GWAS completed successfully using {method}."
+        )
 
 
 def create_gwas_step() -> GWASStep:
@@ -230,3 +391,12 @@ def create_gwas_step() -> GWASStep:
 
 def create_batch_gwas_step() -> BatchGWASStep:
     return BatchGWASStep()
+
+
+__all__ = [
+    "GWASWrapperError",
+    "GWASStep",
+    "BatchGWASStep",
+    "create_gwas_step",
+    "create_batch_gwas_step",
+]

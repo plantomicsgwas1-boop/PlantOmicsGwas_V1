@@ -1,85 +1,80 @@
-# plantvarfilter/linux/__init__.py
+"""
+PlantOmicsGWAS Linux compatibility helpers.
+
+External-tool resolution is implemented centrally in
+``plantvarfilter.core.tools``.
+
+This module remains only as a backward-compatible import layer for older
+code that imports ``plantvarfilter.linux.resolve_tool``.
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
-import os
-import stat
-import subprocess
-from shutil import which
+from typing import Any, Mapping, Optional
+
+from plantvarfilter.core.tools import (
+    ExternalToolError,
+    ToolNotFoundError,
+    ToolValidationError,
+    get_tool_environment,
+    get_tool_version,
+    require_tool as _require_tool,
+    resolve_tool as _resolve_tool,
+    resolve_tool_info,
+)
+
 
 BIN_DIR = Path(__file__).resolve().parent
-LIB_DIR = BIN_DIR / "lib"  # optional vendored .so files (libhts.so.3, etc.)
+LIB_DIR = BIN_DIR / "lib"
 
 
-def _ensure_exec(p: Path) -> None:
+def resolve_tool(
+    name: str,
+    tools: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Resolve an external executable using the central PlantOmicsGWAS
+    tool-resolution system.
+
+    This function preserves the historical Linux-module behavior:
+    a tool that simply cannot be found returns ``None``.
+
+    Invalid explicit configuration or a discovered-but-invalid executable
+    is not silently ignored and is allowed to raise its central resolver
+    error.
+
+    New code should import ``resolve_tool`` directly from
+    ``plantvarfilter.core.tools``.
+    """
     try:
-        mode = p.stat().st_mode
-        p.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    except Exception:
-        pass
+        return _resolve_tool(name, tools=tools)
+    except ToolNotFoundError:
+        return None
 
 
-def _bundled_binary_runs(candidate: Path) -> bool:
+def require_tool(
+    name: str,
+    tools: Optional[Mapping[str, Any]] = None,
+) -> str:
     """
-    Confirm the bundled binary actually starts (e.g. its shared
-    libraries resolve), instead of assuming presence == working.
+    Resolve an external executable or raise a clear error.
+
+    New code should import ``require_tool`` directly from
+    ``plantvarfilter.core.tools``.
     """
-    env = os.environ.copy()
-
-    if LIB_DIR.exists():
-        env["LD_LIBRARY_PATH"] = (
-            f"{LIB_DIR}:{env.get('LD_LIBRARY_PATH', '')}"
-        )
-
-    try:
-        proc = subprocess.run(
-            [str(candidate), "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=10,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    return _require_tool(name, tools=tools)
 
 
-def resolve_tool(name: str) -> str | None:
-    """
-    Resolution order (most reliable first):
-
-    1. A working copy already on the system PATH
-       (e.g. installed via the conda/mamba environment
-       described in the README). This is what most users
-       will have, and it carries its own correct dependencies.
-
-    2. The bundled binary in plantvarfilter/linux/<name>,
-       but ONLY if it actually runs on this machine
-       (some systems are missing shared libraries the
-       bundled binary was built against).
-
-    Returns None, with a clear error surfaced by the caller,
-    if neither option works.
-    """
-    sys_path = which(name)
-    if sys_path:
-        return sys_path
-
-    candidate = BIN_DIR / name
-
-    if candidate.exists():
-        _ensure_exec(candidate)
-
-        if _bundled_binary_runs(candidate):
-            return str(candidate)
-
-        raise RuntimeError(
-            f"\nThe bundled '{name}' binary could not run on this system "
-            f"(likely a missing shared library, e.g. libhts.so.3), and no "
-            f"working system installation of '{name}' was found on PATH.\n\n"
-            f"Fix with either:\n"
-            f"  1) Install it via conda/mamba (recommended):\n"
-            f"       mamba install -c bioconda {name}\n"
-            f"  2) Or install the missing system library, e.g. (Rocky/RHEL):\n"
-            f"       dnf install -y htslib htslib-libs\n"
-        )
-
-    return None
+__all__ = [
+    "BIN_DIR",
+    "LIB_DIR",
+    "ExternalToolError",
+    "ToolNotFoundError",
+    "ToolValidationError",
+    "resolve_tool",
+    "require_tool",
+    "resolve_tool_info",
+    "get_tool_environment",
+    "get_tool_version",
+]
