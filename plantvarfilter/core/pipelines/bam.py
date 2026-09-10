@@ -1,99 +1,416 @@
 """
 PlantOmicsGWAS Core Pipeline - BAM Processing
 
-Wrapper for:
-plantvarfilter.samtools_utils.Samtools
+Workflow wrapper for:
+    plantvarfilter.samtools_utils.Samtools
+
+The BAM-processing implementation remains inside Samtools.preprocess().
+This wrapper only resolves workflow inputs, validates them, invokes the
+core implementation, validates the generated artifacts, and publishes
+stable workflow outputs.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 from plantvarfilter.core.context import PipelineContext
 from plantvarfilter.core.step import PipelineStep
 from plantvarfilter.samtools_utils import Samtools
 
 
+class BamProcessingWrapperError(RuntimeError):
+    """Raised when the BAM-processing workflow wrapper cannot complete safely."""
+
+
+def _get_config(context: PipelineContext) -> Dict[str, Any]:
+    cfg = context.config.get("bam_processing", {})
+
+    if cfg is None:
+        return {}
+
+    if not isinstance(cfg, dict):
+        raise ValueError("Configuration section 'bam_processing' must be a mapping.")
+
+    return cfg
+
+
+def _get_setting(
+    context: PipelineContext,
+    cfg: Dict[str, Any],
+    key: str,
+    default: Any = None,
+) -> Any:
+    value = context.get_input(key)
+
+    if value is not None:
+        return value
+
+    if key in cfg:
+        return cfg[key]
+
+    return default
+
+
+def _parse_int(value: Any, label: str, minimum: Optional[int] = None) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be an integer.") from exc
+
+    if minimum is not None and parsed < minimum:
+        raise ValueError(f"{label} must be >= {minimum}.")
+
+    return parsed
+
+
+def _parse_bool(value: Any, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+
+        if normalized in {"1", "true", "yes", "y", "on"}:
+            return True
+
+        if normalized in {"0", "false", "no", "n", "off"}:
+            return False
+
+    raise ValueError(f"{label} must be boolean.")
+
+
+def _require_nonempty_file(value: Any, label: str) -> Path:
+    if not value:
+        raise ValueError(f"Missing required input: {label}")
+
+    path = Path(str(value)).expanduser().resolve()
+
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} not found: {path}")
+
+    if path.stat().st_size <= 0:
+        raise ValueError(f"{label} is empty: {path}")
+
+    return path
+
+
 class BamProcessingStep(PipelineStep):
     step_id = "bam_processing"
     name = "BAM Processing"
     description = "Sort, fixmate, mark duplicates, index, and generate BAM QC statistics."
+    version = "1.1"
 
-    def _find_bam(self, bam_dir: Path) -> str:
-        bam_files = sorted(bam_dir.glob("*.bam"))
+    @staticmethod
+    def _find_single_alignment_file(bam_dir: Path) -> str:
+        if not bam_dir.exists():
+            raise FileNotFoundError(f"BAM directory not found: {bam_dir}")
 
-        if not bam_files:
-            raise FileNotFoundError(f"No BAM files found in: {bam_dir}")
+        if not bam_dir.is_dir():
+            raise NotADirectoryError(f"BAM path is not a directory: {bam_dir}")
 
-        # Prefer alignment output if present
-        preferred = [
-            p for p in bam_files
-            if "alignment" in p.name.lower() or "sorted" in p.name.lower()
-        ]
+        candidates = sorted(
+            [
+                path.resolve()
+                for path in bam_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in {".bam", ".sam", ".cram"}
+            ],
+            key=lambda path: path.name,
+        )
 
-        return str(preferred[0] if preferred else bam_files[0])
+        if not candidates:
+            raise FileNotFoundError(
+                f"No BAM/SAM/CRAM files found in: {bam_dir}"
+            )
 
-    def execute(self, context: PipelineContext) -> None:
-        bam_file = (
-            context.get_input("final_bam")
-            or context.get_input("bam_file")
+        if len(candidates) > 1:
+            raise ValueError(
+                "Automatic BAM-processing input discovery is ambiguous. "
+                f"Found {len(candidates)} alignment files in {bam_dir}. "
+                "Provide bam_file explicitly."
+            )
+
+        return str(candidates[0])
+
+    def _resolve_input_alignment(self, context: PipelineContext) -> Path:
+        value = (
+            context.get_input("bam_file")
             or context.get_input("alignment_bam")
             or context.get_input("bam")
+            or context.get_input("final_bam")
         )
 
-        bam_dir = (
+        if value:
+            path = _require_nonempty_file(value, "bam_file")
+
+            if path.suffix.lower() not in {".bam", ".sam", ".cram"}:
+                raise ValueError(
+                    f"Unsupported BAM-processing input: {path}. "
+                    "Expected BAM, SAM, or CRAM."
+                )
+
+            return path
+
+        bam_dir_value = (
             context.get_input("bam_dir")
-            or str(context.output_dir / "alignment")
+            or str(Path(context.output_dir) / "alignment")
         )
 
-        if not bam_file:
-            bam_dir_path = Path(bam_dir)
+        bam_dir = Path(str(bam_dir_value)).expanduser().resolve()
 
-            if not bam_dir_path.exists():
-                raise FileNotFoundError(f"BAM directory not found: {bam_dir_path}")
+        discovered = self._find_single_alignment_file(bam_dir)
 
-            bam_file = self._find_bam(bam_dir_path)
+        return _require_nonempty_file(discovered, "bam_file")
 
-        bam_path = Path(bam_file)
+    @staticmethod
+    def _validate_output_file(
+        value: Any,
+        label: str,
+        required: bool = True,
+    ) -> Optional[str]:
+        if not value:
+            if required:
+                raise BamProcessingWrapperError(
+                    f"BAM processing completed without reporting {label}."
+                )
 
-        if not bam_path.exists():
-            raise FileNotFoundError(f"BAM file not found: {bam_path}")
+            return None
 
-        out_dir = context.output_dir / "bam_processing"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        path = Path(str(value)).expanduser().resolve()
 
-        out_prefix = str(out_dir / bam_path.stem)
+        if not path.is_file():
+            raise BamProcessingWrapperError(
+                f"BAM processing completed but {label} was not created: {path}"
+            )
 
-        remove_dups = bool(context.compute.get("remove_duplicates", False))
-        compute_stats = bool(context.compute.get("compute_bam_stats", True))
-        keep_temps = bool(context.compute.get("keep_temps", False))
+        if path.stat().st_size <= 0:
+            raise BamProcessingWrapperError(
+                f"BAM processing completed but {label} is empty: {path}"
+            )
+
+        return str(path)
+
+    def execute(self, context: PipelineContext) -> None:
+        cfg = _get_config(context)
+
+        input_path = self._resolve_input_alignment(context)
+
+        threads_value = context.get_input("threads")
+
+        if threads_value is None:
+            threads_value = cfg.get(
+                "threads",
+                getattr(context, "threads", 1),
+            )
+
+        threads = _parse_int(
+            threads_value,
+            "bam_processing.threads",
+            minimum=1,
+        )
+
+        remove_duplicates_value = context.get_input("remove_duplicates")
+
+        if remove_duplicates_value is None:
+            remove_duplicates_value = cfg.get(
+                "remove_duplicates",
+                context.compute.get("remove_duplicates", False),
+            )
+
+        remove_duplicates = _parse_bool(
+            remove_duplicates_value,
+            "bam_processing.remove_duplicates",
+        )
+
+        compute_stats_value = context.get_input("compute_bam_stats")
+
+        if compute_stats_value is None:
+            compute_stats_value = cfg.get(
+                "compute_bam_stats",
+                context.compute.get("compute_bam_stats", True),
+            )
+
+        compute_stats = _parse_bool(
+            compute_stats_value,
+            "bam_processing.compute_bam_stats",
+        )
+
+        keep_temps_value = context.get_input("keep_temps")
+
+        if keep_temps_value is None:
+            keep_temps_value = cfg.get(
+                "keep_temps",
+                context.compute.get("keep_temps", False),
+            )
+
+        keep_temps = _parse_bool(
+            keep_temps_value,
+            "bam_processing.keep_temps",
+        )
+
+        out_dir = (
+            Path(context.output_dir)
+            .expanduser()
+            .resolve()
+            / "bam_processing"
+        )
+
+        out_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        out_prefix_value = context.get_input("out_prefix")
+
+        if out_prefix_value is None:
+            out_prefix_value = cfg.get(
+                "out_prefix",
+                input_path.stem,
+            )
+
+        out_prefix_name = str(out_prefix_value).strip()
+
+        if not out_prefix_name:
+            raise ValueError(
+                "bam_processing.out_prefix must not be empty."
+            )
+
+        if Path(out_prefix_name).name != out_prefix_name:
+            raise ValueError(
+                "bam_processing.out_prefix must be a filename prefix, not a path."
+            )
+
+        out_prefix = str(
+            out_dir / out_prefix_name
+        )
 
         samtools = Samtools()
 
-        result = samtools.preprocess(
-            input_path=str(bam_path),
-            out_prefix=out_prefix,
-            threads=context.threads,
-            remove_dups=remove_dups,
-            compute_stats=compute_stats,
-            log=print,
-            keep_temps=keep_temps,
+        try:
+            result = samtools.preprocess(
+                input_path=str(input_path),
+                out_prefix=out_prefix,
+                threads=threads,
+                remove_dups=remove_duplicates,
+                compute_stats=compute_stats,
+                log=print,
+                keep_temps=keep_temps,
+            )
+
+        except Exception as exc:
+            raise BamProcessingWrapperError(
+                f"BAM processing failed for: {input_path}"
+            ) from exc
+
+        final_bam = self._validate_output_file(
+            result.final_bam,
+            "final BAM",
         )
 
-        self.add_output("bam_processing_dir", str(out_dir))
-        self.add_output("final_bam", result.final_bam)
-        self.add_output("sorted_bam", result.final_bam)
-        self.add_output("bam_file", result.final_bam)
+        bai = self._validate_output_file(
+            result.bai,
+            "BAM index",
+            required=False,
+        )
 
-        if result.bai:
-            self.add_output("bai", result.bai)
-            self.add_output("bam_index", result.bai)
+        if bai is None:
+            raise BamProcessingWrapperError(
+                "BAM processing completed without producing a BAM index."
+            )
 
-        for key, value in result.stats_files.items():
-            self.add_output(key, value)
+        stats_files: Dict[str, str] = {}
 
-        self.result.message = "BAM processing completed successfully."
+        raw_stats_files = getattr(
+            result,
+            "stats_files",
+            {},
+        )
+
+        if raw_stats_files is None:
+            raw_stats_files = {}
+
+        if not isinstance(raw_stats_files, dict):
+            raise BamProcessingWrapperError(
+                "Samtools.preprocess() returned an invalid stats_files object."
+            )
+
+        for key, value in raw_stats_files.items():
+            validated = self._validate_output_file(
+                value,
+                f"BAM statistics artifact '{key}'",
+                required=False,
+            )
+
+            if validated is not None:
+                stats_files[str(key)] = validated
+
+        if compute_stats and not stats_files:
+            raise BamProcessingWrapperError(
+                "compute_bam_stats=True was requested but no BAM statistics "
+                "artifacts were produced."
+            )
+
+        self.add_output(
+            "bam_processing_dir",
+            str(out_dir),
+        )
+
+        self.add_output(
+            "final_bam",
+            final_bam,
+        )
+
+        self.add_output(
+            "final_bams",
+            [final_bam],
+        )
+
+        self.add_output(
+            "sorted_bam",
+            final_bam,
+        )
+
+        self.add_output(
+            "bam_file",
+            final_bam,
+        )
+
+        self.add_output(
+            "bai",
+            bai,
+        )
+
+        self.add_output(
+            "bam_index",
+            bai,
+        )
+
+        self.add_output(
+            "bam_indexes",
+            [bai],
+        )
+
+        for key, value in stats_files.items():
+            self.add_output(
+                key,
+                value,
+            )
+
+        self.result.message = (
+            "BAM processing completed successfully."
+        )
 
 
 def create_step() -> BamProcessingStep:
     return BamProcessingStep()
+
+
+__all__ = [
+    "BamProcessingWrapperError",
+    "BamProcessingStep",
+    "create_step",
+]

@@ -983,30 +983,124 @@ def cmd_pangenome(args: argparse.Namespace) -> int:
         subset_n=args.subset_n,
         threads=args.threads,
         minigraph_preset=args.preset,
-        backbone_strategy=args.backbone,
+        backbone_strategy=args.backbone_strategy,
+        backbone=_abspath(args.backbone) if args.backbone else None,
         logger=log,
         vg_gzip_only=args.vg_gzip_only,
     )
     _dump_json(res)
-    return _exit_ok("Pangenome built.")
+    return _exit_ok("Pangenome graph built.")
 
 
 def _parser_pangenome(sp: argparse._SubParsersAction) -> None:
-    p = sp.add_parser("pangenome",
-                      help="Build a graph-based pangenome (minigraph + vg).")
-    p.add_argument("--assemblies", required=True,
-                   help="Multi-FASTA file OR a directory containing FASTAs.")
-    p.add_argument("--out",        required=True, help="Output directory.")
+    p = sp.add_parser(
+        "pangenome",
+        help="Build a graph-based pangenome from multiple genome assemblies.",
+    )
+    p.add_argument(
+        "--assemblies",
+        required=True,
+        help="Directory containing assembly FASTAs or another assembly input accepted by the builder.",
+    )
+    p.add_argument("--out", required=True, help="Output directory.")
     p.add_argument("--mode", choices=["full", "fast"], default="full")
-    p.add_argument("--subset-n", type=int, default=25,
-                   help="Top-N largest inputs in 'fast' mode.")
+    p.add_argument(
+        "--subset-n",
+        type=int,
+        default=25,
+        help="Maximum number of selected assemblies in fast mode (default: 25).",
+    )
     p.add_argument("--threads", type=int, default=8)
-    p.add_argument("--preset", default="ggs", help="minigraph preset (-x).")
-    p.add_argument("--backbone", default="largest",
-                   choices=["largest", "first"], help="Backbone selection strategy.")
-    p.add_argument("--vg-gzip-only", action="store_true")
+    p.add_argument("--preset", default="ggs", help="Minigraph preset passed through the graph builder.")
+    p.add_argument(
+        "--backbone-strategy",
+        choices=["largest", "first"],
+        default="largest",
+        help="Automatic backbone selection strategy when --backbone is not supplied.",
+    )
+    p.add_argument(
+        "--backbone",
+        default=None,
+        help="Explicit backbone assembly FASTA. Overrides automatic backbone selection.",
+    )
+    p.add_argument(
+        "--vg-gzip-only",
+        action="store_true",
+        help="Keep only the gzip-compressed VG output when supported by the builder.",
+    )
     _add_common_args(p)
     p.set_defaults(func=cmd_pangenome)
+
+
+# ============================================================================
+# Subcommand: graph-genotype
+# ============================================================================
+
+def cmd_graph_genotype(args: argparse.Namespace) -> int:
+    from plantvarfilter.pangenome_module.graph_genotyping import (
+        genotype_pangenome_graph,
+        load_sample_manifest,
+    )
+
+    log = make_logger(args)
+    samples = load_sample_manifest(_abspath(args.samples))
+
+    res = genotype_pangenome_graph(
+        graph_path=_abspath(args.graph),
+        samples=samples,
+        output_dir=_ensure_dir(args.out),
+        reference_paths=args.reference_paths,
+        threads=args.threads,
+        min_mapq=args.min_mapq,
+        min_base_quality=args.min_base_quality,
+        ploidy=args.ploidy,
+        keep_raw_gam=not args.no_keep_raw_gam,
+        keep_raw_vcf=args.keep_raw_vcf,
+        logger=log,
+    )
+
+    _dump_json(res)
+    return _exit_ok(f"Graph genotyping complete: {res.cohort_vcf_gz}")
+
+
+def _parser_graph_genotype(sp: argparse._SubParsersAction) -> None:
+    p = sp.add_parser(
+        "graph-genotype",
+        help="Map short reads to a pangenome graph and produce a cohort VCF.",
+    )
+    p.add_argument(
+        "--graph",
+        required=True,
+        help="Input pangenome graph in GFA, VG, or GBZ form supported by the graph-genotyping module.",
+    )
+    p.add_argument(
+        "--samples",
+        required=True,
+        help="Tab-delimited sample manifest with sample_id, read1, and optional read2 columns.",
+    )
+    p.add_argument(
+        "--reference-paths",
+        nargs="+",
+        required=True,
+        help="Explicit graph reference/backbone path names defining VCF coordinates.",
+    )
+    p.add_argument("--out", required=True, help="Output directory.")
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--min-mapq", type=int, default=0)
+    p.add_argument("--min-base-quality", type=int, default=0)
+    p.add_argument("--ploidy", type=int, choices=[1, 2], default=2)
+    p.add_argument(
+        "--no-keep-raw-gam",
+        action="store_true",
+        help="Delete raw/intermediate GAM files after successful sample genotyping.",
+    )
+    p.add_argument(
+        "--keep-raw-vcf",
+        action="store_true",
+        help="Keep uncompressed raw per-sample and graph-site VCF intermediates.",
+    )
+    _add_common_args(p)
+    p.set_defaults(func=cmd_graph_genotype)
 
 
 # ============================================================================
@@ -1025,6 +1119,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "  plantomicsgwas vcf2bed   --vcf calls.vcf.gz --out data --maf 0.05\n"
             "  plantomicsgwas gwas      --bed data --pheno pheno.txt "
             "--algo FaST-LMM --out results/\n"
+            "  plantomicsgwas pangenome --assemblies assemblies/ --out pan/\n"
+            "  plantomicsgwas graph-genotype --graph pan/pangenome.gfa "
+            "--samples samples.tsv --reference-paths chr1 chr2 --out graph_calls/\n"
         ),
     )
     parser.add_argument("--version", action="store_true",
@@ -1048,6 +1145,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _parser_ld_decay(sp)
     _parser_ld_heatmap(sp)
     _parser_pangenome(sp)
+    _parser_graph_genotype(sp)
 
     return parser
 

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "PlantOmicsGwas"
 version = "1.0.3"
-description = "Integrated GWAS, genomic prediction, GUI, CLI, Compute Engine, and HPC pipeline for plant genomics."
+description = "Integrated GWAS, genomic prediction, pangenome analysis, GUI, CLI, Compute Engine, and HPC workflows for plant genomics."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -44,8 +44,6 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Operating System :: POSIX :: Linux",
-    "Operating System :: Microsoft :: Windows",
-    "Operating System :: MacOS",
     "License :: OSI Approved :: MIT License",
     "Natural Language :: English"
 ]
@@ -72,16 +70,11 @@ gwas = [
     "geneview"
 ]
 
-hpc = [
-    "pyyaml>=6.0"
-]
-
 all = [
     "xgboost>=2.0",
     "fastlmm; python_version < '3.12'",
     "pysnptools",
-    "geneview",
-    "pyyaml>=6.0"
+    "geneview"
 ]
 
 
@@ -113,7 +106,6 @@ include = ["plantvarfilter*"]
 plantvarfilter = [
     "assets/**/*",
     "linux/*",
-    "windows/*",
-    "mac/*",
+    "linux/lib/*",
     "install_plantomicsgwas.sh"
 ]

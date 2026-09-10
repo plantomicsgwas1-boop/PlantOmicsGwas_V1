@@ -2,85 +2,142 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 import gzip
 import io
-import os
-import shutil
-import subprocess
-import statistics
 import json
+import statistics
+import subprocess
 
 import matplotlib.pyplot as plt
+
+from plantvarfilter.core.tools import (
+    ExternalToolError,
+    ToolNotFoundError,
+    get_tool_environment,
+    resolve_tool,
+)
 
 
 @dataclass
 class FastqQCReport:
     """Lightweight summary for FASTQ quality control."""
-    platform: str                     # "illumina", "ont", "pb"
+
+    platform: str
     n_reads: int
     mean_length: float
     median_length: float
-    gc_percent: float                 # overall (per-base)
-    n_percent: float                  # overall (per-base)
-    mean_phred: Optional[float]       # None when qualities are missing
+    gc_percent: float
+    n_percent: float
+    mean_phred: Optional[float]
     per_cycle_q_mean_png: Optional[str]
     length_hist_png: Optional[str]
     gc_hist_png: Optional[str]
     fastqc_html: Optional[str]
     report_txt: str
-    verdict: str                      # "Pass" | "Warning" | "Fail"
-    details_json: str                 # machine-readable dump of metrics
+    verdict: str
+    details_json: str
 
     def to_dict(self) -> Dict:
-        d = asdict(self)
-        return d
+        return asdict(self)
 
 
 def _open_text_fastq(path: str) -> io.TextIOBase:
     p = Path(path)
-    if p.suffix == ".gz":
-        return io.TextIOWrapper(gzip.open(p, "rb"))
-    return open(p, "r")
+
+    if p.suffix.lower() == ".gz":
+        return io.TextIOWrapper(
+            gzip.open(p, "rb"),
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    return open(
+        p,
+        "r",
+        encoding="utf-8",
+        errors="replace",
+    )
 
 
 def _iter_fastq_reads(path: str) -> Iterator[Tuple[str, str]]:
-    """Yield (seq, qual) tuples; qual may be '' for missing qualities."""
+    """
+    Yield ``(sequence, quality)`` tuples.
+
+    Quality is returned as an empty string when the FASTQ record does not
+    contain a quality string matching the sequence length.
+    """
+
     with _open_text_fastq(path) as fh:
         while True:
-            h = fh.readline()
-            if not h:
+            header = fh.readline()
+
+            if not header:
                 break
-            seq = fh.readline().strip()
-            plus = fh.readline()
-            qual = fh.readline().strip()
-            # If the record is malformed, stop gracefully
-            if not plus:
+
+            seq_line = fh.readline()
+            plus_line = fh.readline()
+            qual_line = fh.readline()
+
+            if not seq_line or not plus_line or not qual_line:
                 break
-            # Some long-read files may have empty qualities
+
+            seq = seq_line.strip()
+            qual = qual_line.strip()
+
+            if not plus_line.startswith("+"):
+                break
+
             if len(qual) != len(seq):
                 qual = ""
+
             yield seq, qual
 
 
-def _consume_fastq(paths: List[str],
-                   sample_max: int,
-                   compute_per_cycle_q: bool = True
-                   ) -> Tuple[int, List[int], int, int, int, List[float], Optional[List[float]]]:
+def _consume_fastq(
+    paths: List[str],
+    sample_max: int,
+    compute_per_cycle_q: bool = True,
+) -> Tuple[
+    int,
+    List[int],
+    int,
+    int,
+    int,
+    List[float],
+    Optional[List[float]],
+]:
     """
-    Stream FASTQ and collect metrics.
+    Stream FASTQ files and collect lightweight quality metrics.
 
-    Returns:
-        n_reads
-        lengths (list)
-        gc_bases
-        n_bases
-        total_bases
-        q_values_sample (subset of per-read mean phred for histogram)
-        per_cycle_q_mean (list) or None
+    Returns
+    -------
+    n_reads
+        Number of sampled reads.
+    lengths
+        Read lengths.
+    gc_bases
+        Total G/C bases.
+    n_bases
+        Total N bases.
+    total_bases
+        Total sampled bases.
+    q_values_sample
+        Per-read mean PHRED values.
+    per_cycle_q_mean
+        Mean PHRED value by cycle, when qualities are available.
     """
+
+    try:
+        sample_max = int(sample_max)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sample_max must be an integer.") from exc
+
+    if sample_max < 1:
+        raise ValueError("sample_max must be >= 1.")
+
     n_reads = 0
     lengths: List[int] = []
     gc_bases = 0
@@ -88,43 +145,47 @@ def _consume_fastq(paths: List[str],
     total_bases = 0
     q_values_sample: List[float] = []
 
-    # per-cycle accumulators
     cycle_q_sum: List[int] = []
     cycle_q_cnt: List[int] = []
 
-    for p in paths:
-        for seq, qual in _iter_fastq_reads(p):
+    for path in paths:
+        for seq, qual in _iter_fastq_reads(path):
             n_reads += 1
-            L = len(seq)
-            lengths.append(L)
-            total_bases += L
-            gc_bases += sum(1 for c in seq if c in "GCgc")
+            read_length = len(seq)
+
+            lengths.append(read_length)
+            total_bases += read_length
+            gc_bases += sum(1 for base in seq if base in "GCgc")
             n_bases += seq.count("N") + seq.count("n")
 
-            if qual:
-                # mean phred for this read (phred+33)
-                q_sum = sum((ord(ch) - 33) for ch in qual)
-                q_values_sample.append(q_sum / L)
+            if qual and read_length > 0:
+                q_sum = sum(ord(ch) - 33 for ch in qual)
+                q_values_sample.append(q_sum / read_length)
+
                 if compute_per_cycle_q:
-                    # grow accumulators if needed
-                    if len(cycle_q_sum) < L:
-                        extra = L - len(cycle_q_sum)
+                    if len(cycle_q_sum) < read_length:
+                        extra = read_length - len(cycle_q_sum)
                         cycle_q_sum.extend([0] * extra)
                         cycle_q_cnt.extend([0] * extra)
-                    for i, ch in enumerate(qual):
-                        cycle_q_sum[i] += (ord(ch) - 33)
-                        cycle_q_cnt[i] += 1
+
+                    for index, ch in enumerate(qual):
+                        cycle_q_sum[index] += ord(ch) - 33
+                        cycle_q_cnt[index] += 1
 
             if n_reads >= sample_max:
                 break
+
         if n_reads >= sample_max:
             break
 
     per_cycle_q_mean: Optional[List[float]] = None
+
     if cycle_q_cnt:
         per_cycle_q_mean = [
-            (cycle_q_sum[i] / cycle_q_cnt[i]) if cycle_q_cnt[i] else 0.0
-            for i in range(len(cycle_q_cnt))
+            cycle_q_sum[index] / cycle_q_cnt[index]
+            if cycle_q_cnt[index]
+            else 0.0
+            for index in range(len(cycle_q_cnt))
         ]
 
     return (
@@ -138,9 +199,20 @@ def _consume_fastq(paths: List[str],
     )
 
 
-def _save_histogram(data: List[float], out_png: Path, title: str, xlabel: str) -> None:
+def _save_histogram(
+    data: List[float],
+    out_png: Path,
+    title: str,
+    xlabel: str,
+) -> None:
     if not data:
         return
+
+    out_png.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
     plt.figure()
     plt.hist(data, bins=60)
     plt.title(title)
@@ -151,11 +223,26 @@ def _save_histogram(data: List[float], out_png: Path, title: str, xlabel: str) -
     plt.close()
 
 
-def _save_line(values: List[float], out_png: Path, title: str, ylabel: str, xlabel: str = "Cycle") -> None:
+def _save_line(
+    values: List[float],
+    out_png: Path,
+    title: str,
+    ylabel: str,
+    xlabel: str = "Cycle",
+) -> None:
     if not values:
         return
+
+    out_png.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
     plt.figure()
-    plt.plot(range(1, len(values) + 1), values)
+    plt.plot(
+        range(1, len(values) + 1),
+        values,
+    )
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
@@ -164,47 +251,205 @@ def _save_line(values: List[float], out_png: Path, title: str, ylabel: str, xlab
     plt.close()
 
 
-def _run_fastqc_if_available(paths: List[str], out_dir: Path, logger=print) -> Optional[str]:
-    fastqc = shutil.which("fastqc")
-    if not fastqc:
-        return None
+def _resolve_fastqc(
+    fastqc_bin: Optional[str] = None,
+    tools: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Resolve FastQC through the centralized external-tool policy.
+
+    FastQC is optional. If it is not configured or installed, return None.
+    Invalid explicit configuration remains a hard error.
+    """
+
+    tool_config: Optional[Mapping[str, Any]] = tools
+
+    if fastqc_bin is not None and str(fastqc_bin).strip():
+        tool_config = {
+            "fastqc": str(fastqc_bin).strip(),
+        }
+
     try:
-        cmd = [fastqc, "-o", str(out_dir), "-f", "fastq", "-q", *paths]
-        logger(f"[FQ-QC] $ {' '.join(cmd)}")
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        # Return the first HTML we find
-        htmls = sorted(out_dir.glob("*.html"))
-        return str(htmls[0]) if htmls else None
-    except Exception as e:
-        logger(f"[FQ-QC] fastqc failed: {e}")
+        path = resolve_tool(
+            "fastqc",
+            tools=tool_config,
+        )
+
+    except ToolNotFoundError:
         return None
 
+    except ExternalToolError:
+        raise
 
-def _decide_verdict(platform: str,
-                    n_reads: int,
-                    mean_len: float,
-                    gc_p: float,
-                    n_p: float,
-                    mean_phred: Optional[float]) -> str:
+    return str(path) if path else None
+
+
+def _run_fastqc_if_available(
+    paths: List[str],
+    out_dir: Path,
+    logger=print,
+    fastqc_bin: Optional[str] = None,
+    tools: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
     """
-    Simple rule-based verdict:
-      - Illumina: mean_phred >= 20 and N% < 1 and 50bp <= mean_len <= 300 -> Pass
-      - ONT/PB: N% < 5 and mean_len >= 1000 -> Pass
-      - Otherwise Warning; Fail if reads too few (<1000) or clear red flags
+    Run FastQC when available.
+
+    FastQC remains optional. Absence of FastQC does not cause lightweight
+    PlantOmicsGWAS FASTQ QC to fail.
     """
-    platform = platform.lower()
-    if platform in ("illumina", "short", "sr"):
-        if mean_phred is not None and mean_phred >= 20.0 and n_p < 1.0 and 50 <= mean_len <= 300:
+
+    try:
+        fastqc = _resolve_fastqc(
+            fastqc_bin=fastqc_bin,
+            tools=tools,
+        )
+
+    except ExternalToolError as exc:
+        raise RuntimeError(
+            f"[FQ-QC] Invalid FastQC configuration: {exc}"
+        ) from exc
+
+    if not fastqc:
+        logger(
+            "[FQ-QC] FastQC is unavailable; "
+            "continuing with internal FASTQ QC only."
+        )
+        return None
+
+    cmd = [
+        fastqc,
+        "-o",
+        str(out_dir),
+        "-f",
+        "fastq",
+        "-q",
+        *paths,
+    ]
+
+    logger(
+        f"[FQ-QC] $ {' '.join(cmd)}"
+    )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=get_tool_environment(fastqc),
+            check=False,
+            shell=False,
+        )
+
+    except OSError as exc:
+        logger(
+            f"[FQ-QC] FastQC could not be executed: {exc}"
+        )
+        return None
+
+    output = proc.stdout or ""
+
+    if output.strip():
+        for line in output.strip().splitlines():
+            logger(
+                f"[FQ-QC] {line}"
+            )
+
+    if proc.returncode != 0:
+        logger(
+            f"[FQ-QC] FastQC failed with exit code {proc.returncode}."
+        )
+        return None
+
+    htmls: List[Path] = []
+
+    for input_path in paths:
+        input_name = Path(input_path).name
+
+        if input_name.endswith(".gz"):
+            input_name = input_name[:-3]
+
+        input_stem = Path(input_name).stem
+
+        candidate = out_dir / f"{input_stem}_fastqc.html"
+
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            htmls.append(candidate)
+
+    if not htmls:
+        htmls = sorted(
+            path
+            for path in out_dir.glob("*_fastqc.html")
+            if path.is_file() and path.stat().st_size > 0
+        )
+
+    return str(htmls[0]) if htmls else None
+
+
+def _decide_verdict(
+    platform: str,
+    n_reads: int,
+    mean_len: float,
+    gc_p: float,
+    n_p: float,
+    mean_phred: Optional[float],
+) -> str:
+    """
+    Apply the existing lightweight rule-based QC verdict.
+
+    Illumina / short-read:
+      - Pass when mean PHRED >= 20, N% < 1 and 50 <= mean length <= 300.
+      - Fail for very low sampled read counts, mean PHRED < 15 or N% > 5.
+
+    Long-read:
+      - Pass when N% < 5 and mean length >= 1000.
+      - Fail for very low sampled read counts or N% > 20.
+
+    These are lightweight QC heuristics, not universal biological filters.
+    """
+
+    platform_key = str(platform).strip().lower()
+
+    if platform_key in (
+        "illumina",
+        "short",
+        "sr",
+    ):
+        if (
+            mean_phred is not None
+            and mean_phred >= 20.0
+            and n_p < 1.0
+            and 50 <= mean_len <= 300
+        ):
             return "Pass"
-        if n_reads < 1000 or (mean_phred is not None and mean_phred < 15) or n_p > 5.0:
+
+        if (
+            n_reads < 1000
+            or (
+                mean_phred is not None
+                and mean_phred < 15
+            )
+            or n_p > 5.0
+        ):
             return "Fail"
+
         return "Warning"
-    else:  # ont / pb / long
-        if n_p < 5.0 and mean_len >= 1000:
-            return "Pass"
-        if n_reads < 500 or n_p > 20.0:
-            return "Fail"
-        return "Warning"
+
+    if (
+        n_p < 5.0
+        and mean_len >= 1000
+    ):
+        return "Pass"
+
+    if (
+        n_reads < 500
+        or n_p > 20.0
+    ):
+        return "Fail"
+
+    return "Warning"
 
 
 def run_fastq_qc(
@@ -216,85 +461,283 @@ def run_fastq_qc(
     sample_max: int = 1_000_000,
     use_fastqc_if_available: bool = True,
     logger=print,
+    fastqc_bin: Optional[str] = None,
+    tools: Optional[Mapping[str, Any]] = None,
 ) -> FastqQCReport:
     """
-    Perform lightweight FASTQ QC and optionally call FastQC if available.
-    Returns a FastqQCReport with paths to saved artifacts.
+    Perform lightweight FASTQ QC and optionally run FastQC.
+
+    FastQC is optional. When unavailable, the internal QC analysis continues.
+
+    Parameters
+    ----------
+    reads1
+        Primary FASTQ file.
+    reads2
+        Optional second FASTQ file.
+    platform
+        Sequencing platform label.
+    out_dir
+        Output directory.
+    sample_max
+        Maximum number of reads sampled across supplied FASTQ files.
+    use_fastqc_if_available
+        Attempt to run FastQC when True.
+    logger
+        Logging callback.
+    fastqc_bin
+        Optional explicit FastQC executable path/name.
+    tools
+        Optional external-tool configuration mapping.
+
+    Returns
+    -------
+    FastqQCReport
+        Lightweight FASTQ QC results and generated artifact paths.
     """
-    paths = [reads1] + ([reads2] if reads2 else [])
-    if not all(Path(p).exists() for p in paths):
-        missing = [p for p in paths if not Path(p).exists()]
-        raise FileNotFoundError(f"Missing FASTQ files: {missing}")
 
-    out = Path(out_dir or Path(reads1).parent / "qc").resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    paths = [
+        reads1,
+    ]
 
-    n_reads, lengths, gc_bases, n_bases, total_bases, q_values_sample, per_cycle_q_mean = _consume_fastq(
-        paths, sample_max=sample_max, compute_per_cycle_q=True
+    if reads2:
+        paths.append(
+            reads2
+        )
+
+    validated_paths: List[str] = []
+
+    for path in paths:
+        candidate = Path(
+            path
+        ).expanduser().resolve()
+
+        if not candidate.exists():
+            raise FileNotFoundError(
+                f"FASTQ file not found: {candidate}"
+            )
+
+        if not candidate.is_file():
+            raise ValueError(
+                f"FASTQ path is not a regular file: {candidate}"
+            )
+
+        if candidate.stat().st_size <= 0:
+            raise ValueError(
+                f"FASTQ file is empty: {candidate}"
+            )
+
+        validated_paths.append(
+            str(candidate)
+        )
+
+    paths = validated_paths
+
+    out = Path(
+        out_dir
+        or (
+            Path(paths[0]).parent
+            / "qc"
+        )
+    ).expanduser().resolve()
+
+    out.mkdir(
+        parents=True,
+        exist_ok=True,
     )
 
-    mean_len = statistics.mean(lengths) if lengths else 0.0
-    median_len = statistics.median(lengths) if lengths else 0.0
-    gc_percent = (100.0 * gc_bases / total_bases) if total_bases else 0.0
-    n_percent = (100.0 * n_bases / total_bases) if total_bases else 0.0
-    mean_phred = (statistics.mean(q_values_sample) if q_values_sample else None)
+    (
+        n_reads,
+        lengths,
+        gc_bases,
+        n_bases,
+        total_bases,
+        q_values_sample,
+        per_cycle_q_mean,
+    ) = _consume_fastq(
+        paths,
+        sample_max=sample_max,
+        compute_per_cycle_q=True,
+    )
 
-    # Plots
+    mean_len = (
+        statistics.mean(lengths)
+        if lengths
+        else 0.0
+    )
+
+    median_len = (
+        statistics.median(lengths)
+        if lengths
+        else 0.0
+    )
+
+    gc_percent = (
+        100.0 * gc_bases / total_bases
+        if total_bases
+        else 0.0
+    )
+
+    n_percent = (
+        100.0 * n_bases / total_bases
+        if total_bases
+        else 0.0
+    )
+
+    mean_phred = (
+        statistics.mean(q_values_sample)
+        if q_values_sample
+        else None
+    )
+
     len_png: Optional[str] = None
     gc_hist_png: Optional[str] = None
     per_cycle_png: Optional[str] = None
 
     if lengths:
         len_png_path = out / "length_hist.png"
-        _save_histogram([float(x) for x in lengths], len_png_path, "Read length distribution", "Length (bp)")
-        len_png = str(len_png_path)
 
-        # per-read GC% distribution
+        _save_histogram(
+            [float(value) for value in lengths],
+            len_png_path,
+            "Read length distribution",
+            "Length (bp)",
+        )
+
+        if (
+            len_png_path.is_file()
+            and len_png_path.stat().st_size > 0
+        ):
+            len_png = str(
+                len_png_path
+            )
+
         gc_per_read: List[float] = []
-        # limit for speed
-        cap = min(len(lengths), 50000)
-        i = 0
-        for p in paths:
-            for seq, _ in _iter_fastq_reads(p):
-                if i >= cap:
+
+        cap = min(
+            len(lengths),
+            50_000,
+        )
+
+        read_index = 0
+
+        for path in paths:
+            for seq, _ in _iter_fastq_reads(path):
+                if read_index >= cap:
                     break
+
                 if seq:
-                    gc_per_read.append(100.0 * (sum(ch in "GCgc" for ch in seq) / len(seq)))
-                i += 1
-            if i >= cap:
+                    gc_count = sum(
+                        base in "GCgc"
+                        for base in seq
+                    )
+
+                    gc_per_read.append(
+                        100.0
+                        * gc_count
+                        / len(seq)
+                    )
+
+                read_index += 1
+
+            if read_index >= cap:
                 break
+
         gc_png_path = out / "gc_percent_hist.png"
-        _save_histogram(gc_per_read, gc_png_path, "Per-read GC% distribution", "GC%")
-        gc_hist_png = str(gc_png_path)
+
+        _save_histogram(
+            gc_per_read,
+            gc_png_path,
+            "Per-read GC% distribution",
+            "GC%",
+        )
+
+        if (
+            gc_png_path.is_file()
+            and gc_png_path.stat().st_size > 0
+        ):
+            gc_hist_png = str(
+                gc_png_path
+            )
 
     if per_cycle_q_mean:
         per_cycle_png_path = out / "per_cycle_quality_mean.png"
-        _save_line(per_cycle_q_mean, per_cycle_png_path, "Per-cycle mean PHRED", "Mean PHRED")
-        per_cycle_png = str(per_cycle_png_path)
 
-    # Optional FastQC
+        _save_line(
+            per_cycle_q_mean,
+            per_cycle_png_path,
+            "Per-cycle mean PHRED",
+            "Mean PHRED",
+        )
+
+        if (
+            per_cycle_png_path.is_file()
+            and per_cycle_png_path.stat().st_size > 0
+        ):
+            per_cycle_png = str(
+                per_cycle_png_path
+            )
+
     fastqc_html: Optional[str] = None
+
     if use_fastqc_if_available:
-        fastqc_html = _run_fastqc_if_available(paths, out, logger=logger)
+        fastqc_html = _run_fastqc_if_available(
+            paths,
+            out,
+            logger=logger,
+            fastqc_bin=fastqc_bin,
+            tools=tools,
+        )
 
-    verdict = _decide_verdict(platform, n_reads, mean_len, gc_percent, n_percent, mean_phred)
+    verdict = _decide_verdict(
+        platform,
+        n_reads,
+        mean_len,
+        gc_percent,
+        n_percent,
+        mean_phred,
+    )
 
-    # Text report
     txt = out / "fastq_qc_report.txt"
-    with open(txt, "w") as fw:
-        fw.write(f"Platform: {platform}\n")
-        fw.write(f"Reads (sampled): {n_reads}\n")
-        fw.write(f"Mean length: {mean_len:.2f}\n")
-        fw.write(f"Median length: {median_len:.2f}\n")
-        fw.write(f"GC% (overall): {gc_percent:.2f}\n")
-        fw.write(f"N% (overall): {n_percent:.3f}\n")
-        if mean_phred is not None:
-            fw.write(f"Mean PHRED (approx.): {mean_phred:.2f}\n")
-        fw.write(f"Verdict: {verdict}\n")
-        if fastqc_html:
-            fw.write(f"FastQC: {fastqc_html}\n")
 
-    # Machine-readable details
+    with open(
+        txt,
+        "w",
+        encoding="utf-8",
+    ) as handle:
+        handle.write(
+            f"Platform: {platform}\n"
+        )
+        handle.write(
+            f"Reads (sampled): {n_reads}\n"
+        )
+        handle.write(
+            f"Mean length: {mean_len:.2f}\n"
+        )
+        handle.write(
+            f"Median length: {median_len:.2f}\n"
+        )
+        handle.write(
+            f"GC% (overall): {gc_percent:.2f}\n"
+        )
+        handle.write(
+            f"N% (overall): {n_percent:.3f}\n"
+        )
+
+        if mean_phred is not None:
+            handle.write(
+                f"Mean PHRED (approx.): {mean_phred:.2f}\n"
+            )
+
+        handle.write(
+            f"Verdict: {verdict}\n"
+        )
+
+        if fastqc_html:
+            handle.write(
+                f"FastQC: {fastqc_html}\n"
+            )
+
     details = {
         "platform": platform,
         "n_reads": n_reads,
@@ -303,7 +746,10 @@ def run_fastq_qc(
         "gc_percent_overall": gc_percent,
         "n_percent_overall": n_percent,
         "mean_phred": mean_phred,
-        "per_cycle_quality_mean": per_cycle_q_mean or [],
+        "per_cycle_quality_mean": (
+            per_cycle_q_mean
+            or []
+        ),
         "plots": {
             "length_hist": len_png,
             "gc_hist": gc_hist_png,
@@ -311,9 +757,20 @@ def run_fastq_qc(
         },
         "fastqc_html": fastqc_html,
     }
+
     details_json_path = out / "fastq_qc_details.json"
-    with open(details_json_path, "w") as jf:
-        json.dump(details, jf, indent=2)
+
+    with open(
+        details_json_path,
+        "w",
+        encoding="utf-8",
+    ) as handle:
+        json.dump(
+            details,
+            handle,
+            indent=2,
+            ensure_ascii=False,
+        )
 
     return FastqQCReport(
         platform=platform,
@@ -333,4 +790,7 @@ def run_fastq_qc(
     )
 
 
-__all__ = ["FastqQCReport", "run_fastq_qc"]
+__all__ = [
+    "FastqQCReport",
+    "run_fastq_qc",
+]

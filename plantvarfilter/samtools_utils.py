@@ -1,183 +1,887 @@
 # samtools_utils.py
+
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
-try:
-    from plantvarfilter.linux import resolve_tool
-except Exception:
-    resolve_tool = None
+from plantvarfilter.core.tools import (
+    ExternalToolError,
+    get_tool_environment,
+    require_tool,
+)
+
 
 LogFn = Callable[[str], None]
 
 
 class SamtoolsError(RuntimeError):
     """Exception raised for samtools-related failures."""
-    pass
 
 
-def _resolve_exe(name: str) -> str:
-    """Resolve executable path from bundled tools first, then PATH."""
-    if resolve_tool is not None:
-        exe = resolve_tool(name)
-        if exe:
-            return exe
-    path = shutil.which(name)
-    if path:
-        return path
-    raise SamtoolsError(
-        f"Executable not found: {name}. Bundle it under PlantVarFilter/linux or add to PATH."
+def _resolve_executable(
+    explicit_path: Optional[str] = None,
+    tools: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """
+    Resolve samtools through the centralized PlantOmicsGWAS tool policy.
+
+    Resolution order:
+      1) explicit executable passed directly
+      2) config["tools"]
+      3) system PATH
+      4) supported bundled executable
+    """
+    tool_config: Optional[Mapping[str, Any]] = tools
+
+    if explicit_path is not None and str(explicit_path).strip():
+        tool_config = {
+            "samtools": str(explicit_path).strip(),
+        }
+
+    try:
+        return require_tool(
+            "samtools",
+            tools=tool_config,
+        )
+    except ExternalToolError as exc:
+        raise SamtoolsError(str(exc)) from exc
+
+
+def _emit(
+    log: Optional[LogFn],
+    message: str,
+) -> None:
+    if log is None:
+        return
+
+    try:
+        log(message)
+    except Exception:
+        pass
+
+
+def _run(
+    cmd: Sequence[str],
+    log: Optional[LogFn] = None,
+    cwd: Optional[str] = None,
+) -> str:
+    """
+    Run a command safely and return combined stdout/stderr text.
+
+    Any non-zero return code is treated as failure.
+    """
+    command = [str(item) for item in cmd]
+
+    if not command:
+        raise SamtoolsError(
+            "Cannot execute an empty command."
+        )
+
+    _emit(
+        log,
+        "[CMD] " + " ".join(command),
     )
 
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=get_tool_environment(command[0]),
+            check=False,
+            shell=False,
+        )
+    except OSError as exc:
+        raise SamtoolsError(
+            f"Could not execute command:\n"
+            f"{' '.join(command)}\n"
+            f"{exc}"
+        ) from exc
 
-def _run(cmd: list, log: Optional[LogFn] = None, cwd: Optional[str] = None) -> str:
-    """Run a command, return stdout (decoded safely)."""
-    if log:
-        log(" ".join(cmd))
-    proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = proc.stdout.decode("utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise SamtoolsError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{out}")
-    if out.strip() and log:
-        for line in out.strip().splitlines():
-            log(line)
-    return out
+    output = proc.stdout or ""
 
+    if output.strip():
+        for line in output.strip().splitlines():
+            _emit(
+                log,
+                line,
+            )
 
-def _run_to_file(cmd: list, out_path: str, log: Optional[LogFn] = None, cwd: Optional[str] = None):
-    """Run a command and write its stdout directly to a file."""
-    if log:
-        log(" ".join(cmd) + f" > {out_path}")
-    with open(out_path, "w") as fh:
-        proc = subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         raise SamtoolsError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\nSTDERR:\n{proc.stderr}"
+            f"Command failed with exit code {proc.returncode}:\n"
+            f"{' '.join(command)}\n"
+            f"{output.strip()}"
         )
+
+    return output
+
+
+def _run_to_file(
+    cmd: Sequence[str],
+    out_path: str,
+    log: Optional[LogFn] = None,
+    cwd: Optional[str] = None,
+) -> None:
+    """
+    Run a command and write stdout atomically to a text file.
+    """
+    command = [str(item) for item in cmd]
+
+    if not command:
+        raise SamtoolsError(
+            "Cannot execute an empty command."
+        )
+
+    output_path = Path(out_path).expanduser().resolve()
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    tmp_path = Path(
+        str(output_path) + ".tmp"
+    )
+
+    _emit(
+        log,
+        "[CMD] "
+        + " ".join(command)
+        + f" > {output_path}",
+    )
+
+    try:
+        with open(
+            tmp_path,
+            "w",
+            encoding="utf-8",
+            newline="",
+        ) as handle:
+            proc = subprocess.run(
+                command,
+                cwd=cwd,
+                stdout=handle,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=get_tool_environment(command[0]),
+                check=False,
+                shell=False,
+            )
+
+        stderr = proc.stderr or ""
+
+        if stderr.strip():
+            for line in stderr.strip().splitlines():
+                _emit(
+                    log,
+                    line,
+                )
+
+        if proc.returncode != 0:
+            raise SamtoolsError(
+                f"Command failed with exit code {proc.returncode}:\n"
+                f"{' '.join(command)}\n"
+                f"{stderr.strip()}"
+            )
+
+        os.replace(
+            tmp_path,
+            output_path,
+        )
+
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 @dataclass
 class PreprocessOutputs:
     final_bam: str
     bai: Optional[str]
-    stats_files: Dict[str, str]  # keys: flagstat, stats, idxstats, depth, markdup
+    stats_files: Dict[str, str]
 
 
 class Samtools:
-    def __init__(self, exe: str = "samtools"):
-        self.exe = _resolve_exe(exe)
+    """
+    High-level wrapper around samtools.
 
-    # -------- Basic ops --------
+    Supports BAM/SAM/CRAM preprocessing, duplicate marking,
+    indexing and common QC/statistics commands.
+    """
+
+    def __init__(
+        self,
+        exe: Optional[str] = None,
+        tools: Optional[Mapping[str, Any]] = None,
+    ):
+        self.exe = _resolve_executable(
+            explicit_path=exe,
+            tools=tools,
+        )
+
+    # ------------------------------------------------------------------
+    # Binary / version
+    # ------------------------------------------------------------------
+
     def version(self) -> str:
+        """
+        Return the first line of ``samtools --version`` output.
+        """
         try:
-            proc = subprocess.run([self.exe, "--version"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            out = proc.stdout.decode("utf-8", errors="replace")
-            return out.splitlines()[0].strip() if out else "samtools (unknown)"
-        except Exception as e:
-            return f"samtools (unknown): {e}"
+            output = _run(
+                [
+                    self.exe,
+                    "--version",
+                ]
+            )
+        except SamtoolsError as exc:
+            return f"samtools (unknown): {exc}"
 
-    def sort_name(self, in_bam: str, out_bam: str, threads: int = 4, log: Optional[LogFn] = None):
-        _run([self.exe, "sort", "-n", "-@", str(threads), "-o", out_bam, in_bam], log=log)
+        lines = [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip()
+        ]
 
-    def sort_coord(self, in_bam: str, out_bam: str, threads: int = 4,
-                   tmpdir: Optional[str] = None, log: Optional[LogFn] = None):
-        args = [self.exe, "sort", "-@", str(threads)]
+        if not lines:
+            return "samtools (unknown)"
+
+        return lines[0]
+
+    # ------------------------------------------------------------------
+    # Basic operations
+    # ------------------------------------------------------------------
+
+    def sort_name(
+        self,
+        in_bam: str,
+        out_bam: str,
+        threads: int = 4,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        threads = self._validate_threads(
+            threads
+        )
+
+        self._validate_input_file(
+            in_bam,
+            "Input BAM",
+        )
+
+        self._prepare_output_parent(
+            out_bam
+        )
+
+        _run(
+            [
+                self.exe,
+                "sort",
+                "-n",
+                "-@",
+                str(threads),
+                "-o",
+                out_bam,
+                in_bam,
+            ],
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_bam,
+            "Name-sorted BAM",
+        )
+
+    def sort_coord(
+        self,
+        in_bam: str,
+        out_bam: str,
+        threads: int = 4,
+        tmpdir: Optional[str] = None,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        threads = self._validate_threads(
+            threads
+        )
+
+        self._validate_input_file(
+            in_bam,
+            "Input BAM",
+        )
+
+        self._prepare_output_parent(
+            out_bam
+        )
+
+        args = [
+            self.exe,
+            "sort",
+            "-@",
+            str(threads),
+        ]
+
         if tmpdir:
-            args += ["-T", os.path.join(tmpdir, "samtools_sort_tmp")]
-        args += ["-o", out_bam, in_bam]
-        _run(args, log=log)
+            tmp_directory = Path(
+                tmpdir
+            ).expanduser().resolve()
 
-    def fixmate(self, in_bam_namesorted: str, out_bam: str, add_ms_tag: bool = True,
-                log: Optional[LogFn] = None):
-        args = [self.exe, "fixmate"]
+            tmp_directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            args += [
+                "-T",
+                str(
+                    tmp_directory
+                    / "samtools_sort_tmp"
+                ),
+            ]
+
+        args += [
+            "-o",
+            out_bam,
+            in_bam,
+        ]
+
+        _run(
+            args,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_bam,
+            "Coordinate-sorted BAM",
+        )
+
+    def fixmate(
+        self,
+        in_bam_namesorted: str,
+        out_bam: str,
+        add_ms_tag: bool = True,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        self._validate_input_file(
+            in_bam_namesorted,
+            "Name-sorted BAM",
+        )
+
+        self._prepare_output_parent(
+            out_bam
+        )
+
+        args = [
+            self.exe,
+            "fixmate",
+        ]
+
         if add_ms_tag:
-            args.append("-m")
-        args += [in_bam_namesorted, out_bam]
-        _run(args, log=log)
+            args.append(
+                "-m"
+            )
 
-    def markdup(self, in_bam_coordsorted: str, out_bam: str, threads: int = 4,
-                remove_dups: bool = False, stats_file: Optional[str] = None,
-                log: Optional[LogFn] = None):
-        args = [self.exe, "markdup", "-@", str(threads)]
+        args += [
+            in_bam_namesorted,
+            out_bam,
+        ]
+
+        _run(
+            args,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_bam,
+            "Fixmate BAM",
+        )
+
+    def markdup(
+        self,
+        in_bam_coordsorted: str,
+        out_bam: str,
+        threads: int = 4,
+        remove_dups: bool = False,
+        stats_file: Optional[str] = None,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        threads = self._validate_threads(
+            threads
+        )
+
+        self._validate_input_file(
+            in_bam_coordsorted,
+            "Coordinate-sorted BAM",
+        )
+
+        self._prepare_output_parent(
+            out_bam
+        )
+
+        args = [
+            self.exe,
+            "markdup",
+            "-@",
+            str(threads),
+        ]
+
         if remove_dups:
-            args.append("-r")
+            args.append(
+                "-r"
+            )
+
         if stats_file:
-            args += ["-f", stats_file]
-        args += [in_bam_coordsorted, out_bam]
-        _run(args, log=log)
+            self._prepare_output_parent(
+                stats_file
+            )
 
-    def index(self, bam: str, threads: int = 2, log: Optional[LogFn] = None) -> str:
-        _run([self.exe, "index", "-@", str(threads), bam], log=log)
-        # Typical outputs are bam.bai or basename.bai
-        candidates = [bam + ".bai", os.path.splitext(bam)[0] + ".bai"]
-        for p in candidates:
-            if os.path.exists(p):
-                return p
-        return ""
+            args += [
+                "-f",
+                stats_file,
+            ]
 
-    # -------- QC helpers --------
-    def flagstat(self, bam: str, out_txt: str, log: Optional[LogFn] = None):
-        _run_to_file([self.exe, "flagstat", bam], out_txt, log=log)
+        args += [
+            in_bam_coordsorted,
+            out_bam,
+        ]
 
-    def stats(self, bam: str, out_txt: str, log: Optional[LogFn] = None):
-        _run_to_file([self.exe, "stats", bam], out_txt, log=log)
+        _run(
+            args,
+            log=log,
+        )
 
-    def idxstats(self, bam: str, out_txt: str, log: Optional[LogFn] = None):
-        _run_to_file([self.exe, "idxstats", bam], out_txt, log=log)
+        self._validate_output_file(
+            out_bam,
+            "Duplicate-marked BAM",
+        )
 
-    def depth_all(self, bam: str, out_txt: str, max_depth: Optional[int] = None,
-                  log: Optional[LogFn] = None):
-        args = [self.exe, "depth", "-a"]
+    def index(
+        self,
+        bam: str,
+        threads: int = 2,
+        log: Optional[LogFn] = None,
+    ) -> str:
+        threads = self._validate_threads(
+            threads
+        )
+
+        bam = self._validate_input_file(
+            bam,
+            "BAM",
+        )
+
+        _run(
+            [
+                self.exe,
+                "index",
+                "-@",
+                str(threads),
+                bam,
+            ],
+            log=log,
+        )
+
+        candidates = [
+            bam + ".bai",
+            os.path.splitext(bam)[0] + ".bai",
+        ]
+
+        for candidate in candidates:
+            if (
+                os.path.isfile(candidate)
+                and os.path.getsize(candidate) > 0
+            ):
+                return candidate
+
+        raise SamtoolsError(
+            "samtools index completed successfully but no BAM index "
+            f"was found for: {bam}"
+        )
+
+    # ------------------------------------------------------------------
+    # QC helpers
+    # ------------------------------------------------------------------
+
+    def flagstat(
+        self,
+        bam: str,
+        out_txt: str,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        bam = self._validate_input_file(
+            bam,
+            "BAM",
+        )
+
+        _run_to_file(
+            [
+                self.exe,
+                "flagstat",
+                bam,
+            ],
+            out_txt,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_txt,
+            "flagstat output",
+            allow_empty=True,
+        )
+
+    def stats(
+        self,
+        bam: str,
+        out_txt: str,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        bam = self._validate_input_file(
+            bam,
+            "BAM",
+        )
+
+        _run_to_file(
+            [
+                self.exe,
+                "stats",
+                bam,
+            ],
+            out_txt,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_txt,
+            "samtools stats output",
+            allow_empty=True,
+        )
+
+    def idxstats(
+        self,
+        bam: str,
+        out_txt: str,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        bam = self._validate_input_file(
+            bam,
+            "BAM",
+        )
+
+        _run_to_file(
+            [
+                self.exe,
+                "idxstats",
+                bam,
+            ],
+            out_txt,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_txt,
+            "samtools idxstats output",
+            allow_empty=True,
+        )
+
+    def depth_all(
+        self,
+        bam: str,
+        out_txt: str,
+        max_depth: Optional[int] = None,
+        log: Optional[LogFn] = None,
+    ) -> None:
+        bam = self._validate_input_file(
+            bam,
+            "BAM",
+        )
+
+        args = [
+            self.exe,
+            "depth",
+            "-a",
+        ]
+
         if max_depth is not None:
-            args += ["-d", str(max_depth)]
-        args.append(bam)
-        _run_to_file(args, out_txt, log=log)
+            max_depth = int(
+                max_depth
+            )
 
-    # -------- High-level pipeline --------
-    def preprocess(self,
-                   input_path: str,
-                   out_prefix: Optional[str] = None,
-                   threads: int = 4,
-                   remove_dups: bool = False,
-                   compute_stats: bool = True,
-                   log: Optional[LogFn] = None,
-                   keep_temps: bool = False) -> PreprocessOutputs:
+            if max_depth < 0:
+                raise SamtoolsError(
+                    "max_depth must be >= 0."
+                )
+
+            args += [
+                "-d",
+                str(max_depth),
+            ]
+
+        args.append(
+            bam
+        )
+
+        _run_to_file(
+            args,
+            out_txt,
+            log=log,
+        )
+
+        self._validate_output_file(
+            out_txt,
+            "samtools depth output",
+            allow_empty=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Validation helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_threads(
+        threads: int,
+    ) -> int:
+        try:
+            threads = int(
+                threads
+            )
+        except (TypeError, ValueError) as exc:
+            raise SamtoolsError(
+                "threads must be an integer."
+            ) from exc
+
+        if threads < 1:
+            raise SamtoolsError(
+                "threads must be >= 1."
+            )
+
+        return threads
+
+    @staticmethod
+    def _validate_input_file(
+        path: str,
+        description: str,
+    ) -> str:
+        resolved = Path(
+            path
+        ).expanduser().resolve()
+
+        if not resolved.is_file():
+            raise SamtoolsError(
+                f"{description} not found: {resolved}"
+            )
+
+        if resolved.stat().st_size == 0:
+            raise SamtoolsError(
+                f"{description} is empty: {resolved}"
+            )
+
+        return str(
+            resolved
+        )
+
+    @staticmethod
+    def _prepare_output_parent(
+        path: str,
+    ) -> None:
+        output = Path(
+            path
+        ).expanduser().resolve()
+
+        output.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+    @staticmethod
+    def _validate_output_file(
+        path: str,
+        description: str,
+        allow_empty: bool = False,
+    ) -> str:
+        resolved = Path(
+            path
+        ).expanduser().resolve()
+
+        if not resolved.is_file():
+            raise SamtoolsError(
+                f"{description} was not created: {resolved}"
+            )
+
+        if (
+            not allow_empty
+            and resolved.stat().st_size == 0
+        ):
+            raise SamtoolsError(
+                f"{description} is empty: {resolved}"
+            )
+
+        return str(
+            resolved
+        )
+
+    # ------------------------------------------------------------------
+    # High-level preprocessing pipeline
+    # ------------------------------------------------------------------
+
+    def preprocess(
+        self,
+        input_path: str,
+        out_prefix: Optional[str] = None,
+        threads: int = 4,
+        remove_dups: bool = False,
+        compute_stats: bool = True,
+        log: Optional[LogFn] = None,
+        keep_temps: bool = False,
+    ) -> PreprocessOutputs:
         """
         Pipeline:
-          0) If input is SAM/CRAM -> convert to BAM
-          1) sort -n
+
+          0) SAM/CRAM -> BAM if required
+          1) name sort
           2) fixmate -m
-          3) sort (coordinate)
+          3) coordinate sort
           4) markdup [-r]
           5) index
-          6) optional: flagstat, stats, idxstats, depth
+          6) optional flagstat/stats/idxstats/depth
         """
-        if not os.path.exists(input_path):
-            raise SamtoolsError(f"Input file not found: {input_path}")
+        threads = self._validate_threads(
+            threads
+        )
 
-        workdir = os.path.dirname(os.path.abspath(input_path))
-        stem = os.path.splitext(os.path.basename(input_path))[0]
-        base = out_prefix or f"{stem}.sm"
-        base = os.path.join(workdir, base)
+        input_path = self._validate_input_file(
+            input_path,
+            "Input alignment file",
+        )
 
-        tmpdir = tempfile.mkdtemp(prefix="samtools_", dir=workdir)
-        try:
-            # Step 0: ensure BAM
-            ext = os.path.splitext(input_path)[1].lower()
-            start_bam = base + ".start.bam"
-            if ext == ".bam":
-                if os.path.abspath(input_path) != os.path.abspath(start_bam):
-                    shutil.copyfile(input_path, start_bam)
-            elif ext == ".sam":
-                _run([self.exe, "view", "-bS", "-o", start_bam, input_path], log=log)
-            elif ext == ".cram":
-                _run([self.exe, "view", "-b", "-o", start_bam, input_path], log=log)
+        input_file = Path(
+            input_path
+        )
+
+        workdir = input_file.parent
+
+        stem = input_file.name
+
+        lower_name = stem.lower()
+
+        if lower_name.endswith(".bam"):
+            stem = stem[:-4]
+        elif lower_name.endswith(".sam"):
+            stem = stem[:-4]
+        elif lower_name.endswith(".cram"):
+            stem = stem[:-5]
+        else:
+            raise SamtoolsError(
+                f"Unsupported input extension: {input_file.suffix}"
+            )
+
+        if out_prefix is None or not str(out_prefix).strip():
+            base_path = workdir / f"{stem}.sm"
+
+        else:
+            requested_prefix = Path(
+                str(out_prefix)
+            ).expanduser()
+
+            if requested_prefix.is_absolute():
+                base_path = requested_prefix.resolve()
             else:
-                raise SamtoolsError(f"Unsupported input extension: {ext}")
+                base_path = (
+                    workdir
+                    / requested_prefix
+                ).resolve()
+
+        base_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        base = str(
+            base_path
+        )
+
+        tmpdir = tempfile.mkdtemp(
+            prefix="samtools_",
+            dir=str(base_path.parent),
+        )
+
+        temporary_files = []
+
+        try:
+            # ----------------------------------------------------------
+            # STEP 0
+            # Ensure BAM input
+            # ----------------------------------------------------------
+
+            ext = input_file.suffix.lower()
+
+            start_bam = base + ".start.bam"
+
+            if ext == ".bam":
+                if (
+                    os.path.realpath(input_path)
+                    != os.path.realpath(start_bam)
+                ):
+                    shutil.copyfile(
+                        input_path,
+                        start_bam,
+                    )
+                else:
+                    raise SamtoolsError(
+                        "Intermediate BAM path would overwrite the input BAM."
+                    )
+
+            elif ext == ".sam":
+                _run(
+                    [
+                        self.exe,
+                        "view",
+                        "-b",
+                        "-o",
+                        start_bam,
+                        input_path,
+                    ],
+                    log=log,
+                )
+
+            elif ext == ".cram":
+                _run(
+                    [
+                        self.exe,
+                        "view",
+                        "-b",
+                        "-o",
+                        start_bam,
+                        input_path,
+                    ],
+                    log=log,
+                )
+
+            else:
+                raise SamtoolsError(
+                    f"Unsupported input extension: {ext}"
+                )
+
+            self._validate_output_file(
+                start_bam,
+                "Initial BAM",
+            )
+
+            temporary_files.append(
+                start_bam
+            )
 
             ns_bam = base + ".namesort.bam"
             fx_bam = base + ".fixmate.bam"
@@ -185,46 +889,170 @@ class Samtools:
             dd_bam = base + ".dedup.bam"
             md_stats = base + ".markdup.txt"
 
-            # 1) name sort
-            self.sort_name(start_bam, ns_bam, threads=threads, log=log)
-            # 2) fixmate
-            self.fixmate(ns_bam, fx_bam, add_ms_tag=True, log=log)
-            # 3) coordinate sort
-            self.sort_coord(fx_bam, cs_bam, threads=threads, tmpdir=tmpdir, log=log)
-            # 4) markdup
-            self.markdup(cs_bam, dd_bam, threads=threads, remove_dups=remove_dups,
-                         stats_file=md_stats, log=log)
-            # 5) index
-            bai = self.index(dd_bam, threads=max(1, threads // 2), log=log)
+            temporary_files.extend(
+                [
+                    ns_bam,
+                    fx_bam,
+                    cs_bam,
+                ]
+            )
 
-            stats_files: Dict[str, str] = {"markdup": md_stats}
+            # ----------------------------------------------------------
+            # STEP 1
+            # Name sort
+            # ----------------------------------------------------------
+
+            self.sort_name(
+                start_bam,
+                ns_bam,
+                threads=threads,
+                log=log,
+            )
+
+            # ----------------------------------------------------------
+            # STEP 2
+            # Fixmate
+            # ----------------------------------------------------------
+
+            self.fixmate(
+                ns_bam,
+                fx_bam,
+                add_ms_tag=True,
+                log=log,
+            )
+
+            # ----------------------------------------------------------
+            # STEP 3
+            # Coordinate sort
+            # ----------------------------------------------------------
+
+            self.sort_coord(
+                fx_bam,
+                cs_bam,
+                threads=threads,
+                tmpdir=tmpdir,
+                log=log,
+            )
+
+            # ----------------------------------------------------------
+            # STEP 4
+            # Mark/remove duplicates
+            # ----------------------------------------------------------
+
+            self.markdup(
+                cs_bam,
+                dd_bam,
+                threads=threads,
+                remove_dups=remove_dups,
+                stats_file=md_stats,
+                log=log,
+            )
+
+            self._validate_output_file(
+                dd_bam,
+                "Final duplicate-processed BAM",
+            )
+
+            # ----------------------------------------------------------
+            # STEP 5
+            # BAM index
+            # ----------------------------------------------------------
+
+            bai = self.index(
+                dd_bam,
+                threads=max(
+                    1,
+                    threads // 2,
+                ),
+                log=log,
+            )
+
+            # ----------------------------------------------------------
+            # STEP 6
+            # QC/statistics
+            # ----------------------------------------------------------
+
+            stats_files: Dict[str, str] = {}
+
+            if (
+                os.path.isfile(md_stats)
+                and os.path.getsize(md_stats) > 0
+            ):
+                stats_files["markdup"] = md_stats
+
             if compute_stats:
-                flagstat_p = base + ".flagstat.txt"
-                stats_p = base + ".stats.txt"
-                idxstats_p = base + ".idxstats.txt"
-                depth_p = base + ".depth.txt"
-                self.flagstat(dd_bam, flagstat_p, log=log)
-                self.stats(dd_bam, stats_p, log=log)
-                self.idxstats(dd_bam, idxstats_p, log=log)
-                self.depth_all(dd_bam, depth_p, log=log)
-                stats_files.update({
-                    "flagstat": flagstat_p,
-                    "stats": stats_p,
-                    "idxstats": idxstats_p,
-                    "depth": depth_p
-                })
+                flagstat_path = base + ".flagstat.txt"
+                stats_path = base + ".stats.txt"
+                idxstats_path = base + ".idxstats.txt"
+                depth_path = base + ".depth.txt"
+
+                self.flagstat(
+                    dd_bam,
+                    flagstat_path,
+                    log=log,
+                )
+
+                self.stats(
+                    dd_bam,
+                    stats_path,
+                    log=log,
+                )
+
+                self.idxstats(
+                    dd_bam,
+                    idxstats_path,
+                    log=log,
+                )
+
+                self.depth_all(
+                    dd_bam,
+                    depth_path,
+                    log=log,
+                )
+
+                stats_files.update(
+                    {
+                        "flagstat": flagstat_path,
+                        "stats": stats_path,
+                        "idxstats": idxstats_path,
+                        "depth": depth_path,
+                    }
+                )
+
+            # ----------------------------------------------------------
+            # Cleanup
+            # ----------------------------------------------------------
 
             if not keep_temps:
-                for p in (start_bam, ns_bam, fx_bam, cs_bam):
+                for temporary_path in temporary_files:
                     try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except Exception:
+                        if os.path.exists(
+                            temporary_path
+                        ):
+                            os.remove(
+                                temporary_path
+                            )
+                    except OSError:
                         pass
 
-            return PreprocessOutputs(final_bam=dd_bam, bai=bai, stats_files=stats_files)
+            return PreprocessOutputs(
+                final_bam=dd_bam,
+                bai=bai,
+                stats_files=stats_files,
+            )
+
         finally:
             try:
-                os.rmdir(tmpdir)
-            except Exception:
+                shutil.rmtree(
+                    tmpdir,
+                    ignore_errors=True,
+                )
+            except OSError:
                 pass
+
+
+__all__ = [
+    "Samtools",
+    "SamtoolsError",
+    "PreprocessOutputs",
+]
