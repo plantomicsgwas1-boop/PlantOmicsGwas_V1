@@ -89,8 +89,47 @@ ld_analysis:
 
 pangenome:
   enabled: false
-  presence_threshold: 0.8
-  method: pav_gwas
+  trait: yield
+
+  # Marker source for PanGWAS: gene | variant | joint
+  #   gene    : gene PAV (orthogroups recommended)
+  #   variant : allele-level matrix from graph_vcf, filtered_vcf or vcf
+  #   joint   : SNP + indel + SV alleles + gene PAV with SNP-based kinship
+  pav_source: variant
+
+  # Gene PAV from OrthoFinder (Orthogroups.GeneCount.tsv or Orthogroups.tsv).
+  # Gene IDs differ between independently annotated genomes, so orthogroups
+  # are needed to compare genes across accessions. gff_dir is the fallback.
+  orthogroups_file:
+  orthogroups_unassigned_file:
+  orthogroup_sample_map:        # 2 columns: OrthoFinder accession, sample ID
+  soft_core_fraction: 0.95
+
+  # Variant matrix: allele (one 0/1 column per ALT allele) | dosage | site
+  variant_encoding: allele
+  sv_min_length: 50
+
+  # Association model (variant/gene sources)
+  #   category: baseline (ttest, wilcoxon, fisher) | glm (ols, logistic) | lmm (emmax)
+  category: lmm
+  method: emmax
+  covariates_file:              # e.g. PCs from the gwas step
+  kinship_file:
+  loco: true                    # leave-one-chromosome-out kinship (lmm)
+  lmm_missing: mean_impute      # mean_impute | exact
+  logistic_firth: fallback      # fallback | always | never
+  site_tests: true              # joint test of all alleles of a site (ols, emmax)
+
+  # Joint model
+  joint_method: lmm             # lmm | ols | logistic
+  joint_kinship_layer: SNP
+  joint_include_gene_pav: true
+
+  # Marker QC and multiple testing
+  max_marker_missingness: 0.2
+  min_presence_count: 2
+  min_absence_count: 2
+  alpha: 0.05
 
 plots:
   manhattan: true

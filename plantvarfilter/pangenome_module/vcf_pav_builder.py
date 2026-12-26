@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import os
 from collections import Counter
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from cyvcf2 import VCF
+
+
+ENCODINGS = ("allele", "dosage", "site")
+SKIPPED_ALLELES = {"*", "<*>", "<NON_REF>", "."}
 
 
 class VariantPAVBuilderError(RuntimeError):
@@ -16,21 +19,44 @@ class VariantPAVBuilderError(RuntimeError):
 
 class VariantPAVBuilder:
     """
-    Build a binary variant presence/absence (PAV) matrix from a
-    multi-sample VCF/VCF.GZ/BCF file.
+    Build a samples x markers matrix from a multi-sample VCF/VCF.GZ/BCF
+    (a jointly genotyped linear-reference VCF or a graph-derived cohort VCF).
 
-    Rows are samples and columns are variant loci.
+    Encodings
+    ---------
+    ``"allele"`` (default)
+        One column per alternative allele: 1 if the sample carries that
+        allele, 0 if all its called alleles are other alleles, NaN if the
+        genotype is missing. Multi-allelic sites, which are common at
+        structural-variant loci in pangenome graphs, keep their full allelic
+        series instead of being collapsed or split into unrelated biallelic
+        records.
+    ``"dosage"``
+        As ``"allele"``, but the value is the number of copies of the allele
+        (0..ploidy), for additive models.
+    ``"site"``
+        Release 1.0.3 behaviour: one column per site, 1 if any non-reference
+        allele is present. Which allele is present is lost.
 
-    Encoding:
-        0   = all called alleles are reference
-        1   = at least one called allele is non-reference
-        NaN = genotype is missing or partially missing
+    Marker names are ``CHROM:POS:REF:ALT``. Alleles longer than
+    ``max_allele_label`` are written as their length (``312bp``) and
+    symbolic alleles as written in the VCF (``<DEL>``).
 
-    This representation is binary. It does not preserve which alternative
-    allele is present at a multiallelic locus.
+    :meth:`build` also returns a marker annotation table with the site,
+    allele index, number of alleles at the site, allele lengths and the
+    variant class (SNP, MNP, INDEL or SV, with the SV type), so that SNPs,
+    indels and structural variants can be analysed and reported separately.
+    Spanning-deletion (``*``) and gVCF placeholder alleles are not markers.
     """
 
-    def __init__(self, vcf_path: str, max_variants: int = 0):
+    def __init__(
+        self,
+        vcf_path: str,
+        max_variants: int = 0,
+        encoding: str = "allele",
+        sv_min_length: int = 50,
+        max_allele_label: int = 10,
+    ):
         if not vcf_path:
             raise ValueError("vcf_path must not be empty.")
 
@@ -44,6 +70,22 @@ class VariantPAVBuilder:
         if self.max_variants < 0:
             raise ValueError("max_variants must be >= 0.")
 
+        encoding = str(encoding).strip().lower()
+        if encoding not in ENCODINGS:
+            raise ValueError(f"encoding must be one of: {', '.join(ENCODINGS)}.")
+        self.encoding = encoding
+
+        self.sv_min_length = int(sv_min_length)
+        if self.sv_min_length < 1:
+            raise ValueError("sv_min_length must be >= 1.")
+
+        self.max_allele_label = int(max_allele_label)
+        self.annotation_: Optional[pd.DataFrame] = None
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
     def _validate_input(self) -> None:
         path = Path(self.vcf_path)
 
@@ -53,84 +95,96 @@ class VariantPAVBuilder:
         if path.stat().st_size == 0:
             raise VariantPAVBuilderError(f"VCF/BCF is empty: {path}")
 
-    @staticmethod
-    def _build_variant_id(var) -> str:
-        """Use the VCF ID when available, otherwise generate a stable ID."""
-        variant_id = str(var.ID).strip() if var.ID is not None else ""
-
-        if variant_id and variant_id != ".":
-            return variant_id
-
-        alt_alleles = [str(allele) for allele in (var.ALT or []) if allele is not None]
-        alt_string = ",".join(alt_alleles) if alt_alleles else "."
-
-        return f"{var.CHROM}:{var.POS}:{var.REF}:{alt_string}"
+    def _allele_label(self, allele: str) -> str:
+        if allele.startswith("<") or len(allele) <= self.max_allele_label:
+            return allele
+        return f"{len(allele)}bp"
 
     @staticmethod
-    def _make_unique_variant_id(variant_id: str, counts: Counter) -> str:
+    def _make_unique(name: str, counts: Counter) -> str:
         """Prevent duplicate DataFrame column names."""
-        counts[variant_id] += 1
-        occurrence = counts[variant_id]
-
-        if occurrence == 1:
-            return variant_id
-
-        return f"{variant_id}__dup{occurrence}"
+        counts[name] += 1
+        occurrence = counts[name]
+        return name if occurrence == 1 else f"{name}__dup{occurrence}"
 
     @staticmethod
-    def _encode_genotype(genotype: List) -> float:
+    def _info(var, key: str):
+        try:
+            return var.INFO.get(key)
+        except Exception:
+            return None
+
+    def _classify(self, var, ref: str, alt: str, alt_index: int) -> Dict[str, object]:
+        """Variant class, SV type and length change of one ALT allele."""
+        if alt.startswith("<") or "[" in alt or "]" in alt:
+            if alt.startswith("<"):
+                sv_type = alt.strip("<>").split(":")[0]
+            else:
+                sv_type = "BND"
+            info_type = self._info(var, "SVTYPE")
+            if info_type and not alt.startswith("<"):
+                sv_type = str(info_type)
+
+            svlen = self._info(var, "SVLEN")
+            if isinstance(svlen, (tuple, list)):
+                svlen = svlen[alt_index] if alt_index < len(svlen) else svlen[0]
+            if svlen is None and var.end is not None:
+                svlen = int(var.end) - int(var.POS) + 1
+                if sv_type == "DEL":
+                    svlen = -svlen
+            length = int(svlen) if svlen is not None else np.nan
+            return {"variant_class": "SV", "sv_type": sv_type,
+                    "length_change": length, "symbolic": True}
+
+        rl, al = len(ref), len(alt)
+        diff = al - rl
+
+        if max(rl, al) >= self.sv_min_length:
+            sv_type = "INS" if diff > 0 else "DEL" if diff < 0 else "COMPLEX"
+            return {"variant_class": "SV", "sv_type": sv_type,
+                    "length_change": diff, "symbolic": False}
+
+        if rl == al:
+            variant_class = "SNP" if rl == 1 else "MNP"
+        else:
+            variant_class = "INDEL"
+
+        return {"variant_class": variant_class, "sv_type": "",
+                "length_change": diff, "symbolic": False}
+
+    @staticmethod
+    def _encode(alleles: np.ndarray, target: Optional[int], dosage: bool) -> np.ndarray:
         """
-        Encode a cyvcf2 genotype as binary non-reference presence/absence.
+        Encode a (samples x ploidy) allele-index array.
 
-        Examples:
-            0/0       -> 0
-            0/1       -> 1
-            1/1       -> 1
-            0/2       -> 1
-            ./.       -> NaN
-            0/.       -> NaN
-            0/0/0/1   -> 1
+        -1 = missing call, -2 = padding for lower-ploidy samples.
+        ``target=None`` gives the site-level non-reference indicator.
         """
-        if genotype is None or len(genotype) < 2:
-            return np.nan
+        called = alleles != -2
+        missing = np.any((alleles == -1) & called, axis=1) | ~np.any(called, axis=1)
 
-        # cyvcf2 stores the phasing flag as the final element.
-        alleles = genotype[:-1]
+        if target is None:
+            value = np.any((alleles > 0) & called, axis=1).astype(np.float32)
+        else:
+            hits = ((alleles == target) & called).sum(axis=1)
+            value = hits.astype(np.float32) if dosage else (hits > 0).astype(np.float32)
 
-        if not alleles:
-            return np.nan
+        value[missing] = np.nan
+        return value
 
-        normalized_alleles: List[int] = []
+    # ------------------------------------------------------------------
+    # main
+    # ------------------------------------------------------------------
 
-        for allele in alleles:
-            if allele is None:
-                return np.nan
-
-            try:
-                allele = int(allele)
-            except (TypeError, ValueError, OverflowError):
-                return np.nan
-
-            # Negative allele values indicate missing calls.
-            if allele < 0:
-                return np.nan
-
-            normalized_alleles.append(allele)
-
-        if all(allele == 0 for allele in normalized_alleles):
-            return 0.0
-
-        if any(allele > 0 for allele in normalized_alleles):
-            return 1.0
-
-        return np.nan
-
-    def build_matrix(self) -> pd.DataFrame:
-        """Construct a samples × variants binary PAV matrix."""
+    def build(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Return (samples x markers matrix, marker annotation table)."""
         self._validate_input()
 
         vcf: Optional[VCF] = None
         samples: List[str] = []
+        columns: List[np.ndarray] = []
+        names: List[str] = []
+        annotation: List[Dict[str, object]] = []
 
         try:
             vcf = VCF(self.vcf_path, strict_gt=True)
@@ -139,54 +193,81 @@ class VariantPAVBuilder:
             if not samples:
                 raise VariantPAVBuilderError("No samples found in VCF.")
 
-            duplicate_samples = [
-                sample
-                for sample, count in Counter(samples).items()
-                if count > 1
-            ]
-
+            duplicate_samples = [s for s, c in Counter(samples).items() if c > 1]
             if duplicate_samples:
                 raise VariantPAVBuilderError(
-                    "Duplicate sample IDs found in VCF: "
-                    + ", ".join(duplicate_samples)
+                    "Duplicate sample IDs found in VCF: " + ", ".join(duplicate_samples)
                 )
 
-            variant_ids: List[str] = []
-            rows: List[np.ndarray] = []
-            variant_id_counts: Counter = Counter()
-            processed_variants = 0
+            name_counts: Counter = Counter()
+            site_counts: Counter = Counter()
+            processed = 0
 
             for var in vcf:
-                if self.max_variants and processed_variants >= self.max_variants:
+                if self.max_variants and processed >= self.max_variants:
                     break
 
-                genotypes = var.genotypes
-
-                if genotypes is None:
+                try:
+                    gt = np.asarray(var.genotype.array())
+                except Exception as exc:
                     raise VariantPAVBuilderError(
                         f"Variant has no genotype data: {var.CHROM}:{var.POS}"
-                    )
+                    ) from exc
 
-                if len(genotypes) != len(samples):
+                if gt.shape[0] != len(samples):
                     raise VariantPAVBuilderError(
                         "Number of genotypes does not match number of samples at "
                         f"{var.CHROM}:{var.POS}. Samples={len(samples)}, "
-                        f"genotypes={len(genotypes)}"
+                        f"genotypes={gt.shape[0]}"
                     )
 
-                encoded = np.asarray(
-                    [self._encode_genotype(genotype) for genotype in genotypes],
-                    dtype=np.float32,
-                )
+                alleles = gt[:, :-1]  # last column is the phase flag
+                processed += 1
 
-                raw_variant_id = self._build_variant_id(var)
-                variant_id = self._make_unique_variant_id(
-                    raw_variant_id, variant_id_counts
-                )
+                ref = str(var.REF)
+                alts = [str(a) for a in (var.ALT or [])]
+                real = [(k, a) for k, a in enumerate(alts, start=1) if a not in SKIPPED_ALLELES]
+                if not real:
+                    continue
 
-                variant_ids.append(variant_id)
-                rows.append(encoded)
-                processed_variants += 1
+                site = self._make_unique(f"{var.CHROM}:{var.POS}", site_counts)
+                vcf_id = str(var.ID) if var.ID not in (None, ".") else ""
+                ref_label = self._allele_label(ref)
+
+                if self.encoding == "site":
+                    alt_label = ",".join(self._allele_label(a) for _, a in real)
+                    marker = self._make_unique(
+                        vcf_id or f"{var.CHROM}:{var.POS}:{ref_label}:{alt_label}", name_counts
+                    )
+                    classes = [self._classify(var, ref, a, k - 1) for k, a in real]
+                    names.append(marker)
+                    columns.append(self._encode(alleles, None, False))
+                    annotation.append({
+                        "marker": marker, "site": site, "chrom": str(var.CHROM),
+                        "pos": int(var.POS), "vcf_id": vcf_id, "allele_index": 0,
+                        "n_alt_alleles": len(real), "ref_length": len(ref),
+                        "alt_length": np.nan,
+                        "variant_class": "SV" if any(c["variant_class"] == "SV" for c in classes)
+                        else classes[0]["variant_class"] if len(classes) == 1 else "MULTI",
+                        "sv_type": ",".join(sorted({str(c["sv_type"]) for c in classes} - {""})),
+                        "length_change": np.nan, "symbolic": any(c["symbolic"] for c in classes),
+                    })
+                    continue
+
+                for k, alt in real:
+                    marker = self._make_unique(
+                        f"{var.CHROM}:{var.POS}:{ref_label}:{self._allele_label(alt)}", name_counts
+                    )
+                    info = self._classify(var, ref, alt, k - 1)
+                    names.append(marker)
+                    columns.append(self._encode(alleles, k, self.encoding == "dosage"))
+                    annotation.append({
+                        "marker": marker, "site": site, "chrom": str(var.CHROM),
+                        "pos": int(var.POS), "vcf_id": vcf_id, "allele_index": k,
+                        "n_alt_alleles": len(real), "ref_length": len(ref),
+                        "alt_length": np.nan if info["symbolic"] else len(alt),
+                        **info,
+                    })
 
         except VariantPAVBuilderError:
             raise
@@ -203,13 +284,30 @@ class VariantPAVBuilder:
                 except Exception:
                     pass
 
-        if not rows:
-            return pd.DataFrame(index=pd.Index(samples, name="Sample"))
-
-        data = np.vstack(rows).T
-
-        return pd.DataFrame(
-            data,
-            index=pd.Index(samples, name="Sample"),
-            columns=variant_ids,
+        index = pd.Index(samples, name="Sample")
+        ann = pd.DataFrame(
+            annotation,
+            columns=["marker", "site", "chrom", "pos", "vcf_id", "allele_index",
+                     "n_alt_alleles", "ref_length", "alt_length", "variant_class",
+                     "sv_type", "length_change", "symbolic"],
         )
+        self.annotation_ = ann
+
+        if not columns:
+            return pd.DataFrame(index=index), ann
+
+        matrix = pd.DataFrame(np.column_stack(columns), index=index, columns=names)
+        return matrix, ann
+
+    def build_matrix(self) -> pd.DataFrame:
+        """Construct the samples x markers matrix (annotation in ``annotation_``)."""
+        matrix, _ = self.build()
+        return matrix
+
+    def save(self, matrix_path: str, annotation_path: Optional[str] = None) -> Tuple[str, Optional[str]]:
+        """Write the matrix (CSV) and, if a path is given, the annotation (TSV)."""
+        matrix, ann = self.build()
+        matrix.to_csv(matrix_path, index=True)
+        if annotation_path:
+            ann.to_csv(annotation_path, sep="\t", index=False)
+        return matrix_path, annotation_path

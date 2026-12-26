@@ -31,6 +31,7 @@ Design principles
 from __future__ import annotations
 
 import inspect
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -50,6 +51,7 @@ from plantvarfilter.pangenome_module.graph_genotyping import (
 
 from plantvarfilter.pangenome_module.pav_matrix_builder import (
     GenePresenceAbsenceBuilder,
+    OrthogroupPAVBuilder,
 )
 
 from plantvarfilter.pangenome_module.vcf_pav_builder import VariantPAVBuilder
@@ -57,7 +59,9 @@ from plantvarfilter.pangenome_module.vcf_pav_builder import VariantPAVBuilder
 from plantvarfilter.pangenome_module.pangwas_pipeline import (
     load_covariates,
     load_phenotype,
+    pangwas_joint,
     run_pangwas,
+    split_variant_layers,
 )
 
 from plantvarfilter.pangenome_module.pangwas_plots import (
@@ -436,13 +440,17 @@ def _normalise_pav_source(value: Any) -> Optional[str]:
         "graph_vcf": "variant",
         "graph-variant": "variant",
         "graph_variant": "variant",
+
+        "joint": "joint",
+        "combined": "joint",
+        "snp_sv_pav": "joint",
     }
 
     if source not in aliases:
         raise ValueError(
-            "pav_source must identify either the gene-PAV or variant-PAV "
+            "pav_source must identify the gene-PAV, variant-PAV or joint "
             "route. Accepted values include: gene, gene_pav, variant, "
-            "variant_pav, vcf, graph, graph_vcf."
+            "variant_pav, vcf, graph, graph_vcf, joint."
         )
 
     return aliases[source]
@@ -451,9 +459,13 @@ def _normalise_pav_source(value: Any) -> Optional[str]:
 def _validate_pav_dataframe(
     pav: pd.DataFrame,
     source: str,
+    allow_dosage: bool = False,
 ) -> pd.DataFrame:
     """
     Basic structural validation before passing the matrix to PanGWAS.
+
+    Values must be 0, 1 or missing, or with ``allow_dosage`` (variant
+    matrices built with encoding='dosage') non-negative allele counts.
 
     Detailed marker filtering and statistical validation remain the
     responsibility of pangwas_pipeline.run_pangwas().
@@ -548,16 +560,26 @@ def _validate_pav_dataframe(
             finite_mask
         ]
 
-        invalid = (
-            ~np.isclose(
-                observed,
-                0.0,
+        if allow_dosage:
+            invalid = (observed < 0) | ~np.isclose(observed, np.round(observed))
+        else:
+            invalid = (
+                ~np.isclose(
+                    observed,
+                    0.0,
+                )
+                & ~np.isclose(
+                    observed,
+                    1.0,
+                )
             )
-            & ~np.isclose(
-                observed,
-                1.0,
+
+        if invalid.any() and allow_dosage:
+            examples = np.unique(observed[invalid])[:10]
+            raise ValueError(
+                f"{source.capitalize()} dosage matrix contains negative or "
+                "non-integer values. Examples: " + ", ".join(map(str, examples))
             )
-        )
 
         if invalid.any():
             examples = np.unique(
@@ -584,6 +606,7 @@ def _validate_pav_dataframe(
 def _load_pav_matrix(
     path: Path,
     source: str,
+    allow_dosage: bool = False,
 ) -> pd.DataFrame:
     try:
         pav = pd.read_csv(
@@ -598,7 +621,37 @@ def _load_pav_matrix(
     return _validate_pav_dataframe(
         pav=pav,
         source=source,
+        allow_dosage=allow_dosage,
     )
+
+
+def _load_site_mapping(path: Optional[Path]) -> Optional[Dict[str, str]]:
+    """marker -> site mapping from a VariantPAVBuilder annotation table."""
+    if path is None or not Path(path).is_file():
+        return None
+    ann = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    if not {"marker", "site"} <= set(ann.columns):
+        raise PangenomePipelineError(
+            f"Variant annotation {path} lacks the 'marker' and 'site' columns."
+        )
+    return dict(zip(ann["marker"], ann["site"]))
+
+
+def _write_provenance(path: Path, record: Dict[str, Any]) -> Path:
+    def default(value: Any) -> Any:
+        if isinstance(value, (np.integer,)):
+            return int(value)
+        if isinstance(value, (np.floating,)):
+            return float(value)
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, pd.DataFrame):
+            return value.to_dict("records")
+        return str(value)
+
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=2, default=default)
+    return path
 
 
 def _load_external_kinship(
@@ -747,6 +800,9 @@ def _pangwas_extra_config(
         "reml_log_delta_max",
         "logistic_max_iter",
         "logistic_tolerance",
+        "logistic_firth",
+        "loco",
+        "lmm_missing",
     )
 
     extra: Dict[str, Any] = {}
@@ -763,6 +819,15 @@ def _pangwas_extra_config(
 
         if value is not None:
             extra[key] = value
+
+    if "loco" in extra:
+        extra["loco"] = _as_bool(extra["loco"], "loco")
+
+    if "logistic_firth" in extra:
+        extra["logistic_firth"] = str(extra["logistic_firth"]).strip().lower()
+
+    if "lmm_missing" in extra:
+        extra["lmm_missing"] = str(extra["lmm_missing"]).strip().lower()
 
     return extra
 
@@ -1550,13 +1615,80 @@ class PAVMatrixStep(PipelineStep):
     step_id = "pav_matrix"
     name = "Gene PAV Matrix Construction"
     description = (
-        "Build gene presence/absence matrix from GFF/GTF files."
+        "Build gene presence/absence matrix from OrthoFinder orthogroups "
+        "(recommended) or from GFF/GTF gene IDs."
     )
+
+    def _execute_orthogroups(
+        self,
+        context: PipelineContext,
+        pangenome_cfg: Dict[str, Any],
+        orthogroups_file: Any,
+    ) -> None:
+        og_path = _ensure_existing_file(orthogroups_file, "orthogroups_file")
+        out_dir = _output_directory(context)
+
+        unassigned = (context.get_input("orthogroups_unassigned_file")
+                      or pangenome_cfg.get("orthogroups_unassigned_file"))
+        unassigned_path = (_ensure_existing_file(unassigned, "orthogroups_unassigned_file")
+                           if unassigned else None)
+
+        sample_map_file = (context.get_input("orthogroup_sample_map")
+                           or pangenome_cfg.get("orthogroup_sample_map"))
+        sample_map = None
+        if sample_map_file:
+            smap = pd.read_csv(
+                _ensure_existing_file(sample_map_file, "orthogroup_sample_map"),
+                sep=None, engine="python", header=None, dtype=str,
+            )
+            if smap.shape[1] < 2:
+                raise ValueError(
+                    "orthogroup_sample_map needs two columns: OrthoFinder "
+                    "accession name and sample ID."
+                )
+            sample_map = dict(zip(smap.iloc[:, 0].str.strip(), smap.iloc[:, 1].str.strip()))
+
+        builder = OrthogroupPAVBuilder(
+            str(og_path),
+            unassigned_path=str(unassigned_path) if unassigned_path else None,
+            sample_map=sample_map,
+            soft_core_fraction=float(pangenome_cfg.get("soft_core_fraction", 0.95)),
+        )
+
+        out_matrix = out_dir / "gene_pav_matrix.csv"
+        out_cn = out_dir / "gene_copy_number.csv"
+        out_ann = out_dir / "gene_pav_annotation.tsv"
+        builder.save(str(out_matrix), str(out_cn), str(out_ann))
+        _load_pav_matrix(out_matrix, source="gene")
+
+        counts = builder.annotation_["category"].value_counts().to_dict()
+        self.add_output("pangenome_dir", str(out_dir))
+        self.add_output("gene_pav_matrix", str(out_matrix))
+        self.add_output("gene_copy_number", str(out_cn))
+        self.add_output("gene_pav_annotation", str(out_ann))
+        self.add_output("gene_pav_origin", "orthogroups")
+        self.result.message = (
+            "Gene PAV matrix generated from OrthoFinder orthogroups: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        )
 
     def execute(
         self,
         context: PipelineContext,
     ) -> None:
+        pangenome_cfg = _get_pangenome_config(
+            context
+        )
+
+        orthogroups_file = (
+            context.get_input("orthogroups_file")
+            or pangenome_cfg.get("orthogroups_file")
+        )
+
+        if orthogroups_file:
+            self._execute_orthogroups(context, pangenome_cfg, orthogroups_file)
+            return
+
         gff_dir = (
             context.get_input(
                 "gff_dir"
@@ -1565,6 +1697,13 @@ class PAVMatrixStep(PipelineStep):
                 "pav_input"
             )
         )
+
+        if not gff_dir:
+            raise ValueError(
+                "Gene PAV construction needs orthogroups_file (OrthoFinder "
+                "Orthogroups.GeneCount.tsv or Orthogroups.tsv; recommended) "
+                "or gff_dir."
+            )
 
         gff_dir_path = _ensure_existing_directory(
             gff_dir,
@@ -1669,8 +1808,15 @@ class PAVMatrixStep(PipelineStep):
             str(matrix_path),
         )
 
+        self.add_output(
+            "gene_pav_origin",
+            "gene_ids",
+        )
+
         self.result.message = (
-            "Gene PAV matrix generated successfully."
+            "Gene PAV matrix generated from GFF/GTF gene IDs. Gene IDs are "
+            "only comparable when annotations share one ID space; use "
+            "orthogroups_file for independently annotated genomes."
         )
 
 
@@ -1784,17 +1930,40 @@ class VCFPAVStep(PipelineStep):
             / "variant_pav_matrix.csv"
         )
 
+        out_annotation = (
+            out_dir
+            / "variant_pav_annotation.tsv"
+        )
+
+        encoding = str(
+            context.get_input("variant_encoding")
+            or pangenome_cfg.get("variant_encoding", "allele")
+        ).strip().lower()
+
+        sv_min_length = int(
+            context.get_input("sv_min_length")
+            or pangenome_cfg.get("sv_min_length", 50)
+        )
+
         builder = VariantPAVBuilder(
             vcf_path=str(vcf_path),
             max_variants=max_variants,
+            encoding=encoding,
+            sv_min_length=sv_min_length,
         )
 
-        df = builder.build_matrix()
+        df, annotation = builder.build()
 
         df = _validate_pav_dataframe(
             df,
             source="variant",
+            allow_dosage=(encoding == "dosage"),
         )
+
+        annotation.to_csv(out_annotation, sep="\t", index=False)
+        self.add_output("variant_pav_annotation", str(out_annotation))
+        self.add_output("variant_pav_origin", vcf_source)
+        self.add_output("variant_encoding", encoding)
 
         df.to_csv(
             out_matrix,
@@ -1816,9 +1985,11 @@ class VCFPAVStep(PipelineStep):
             str(out_matrix),
         )
 
+        classes = annotation["variant_class"].value_counts().to_dict() if len(annotation) else {}
         self.result.message = (
-            "Variant PAV matrix generated successfully from "
-            f"{vcf_source} multi-sample VCF input."
+            f"Variant matrix ({encoding} encoding) generated from {vcf_source} "
+            "multi-sample VCF input: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(classes.items()))
         )
 
 
@@ -1828,16 +1999,23 @@ class VCFPAVStep(PipelineStep):
 
 class PanGWASStep(PipelineStep):
     """
-    Run PanGWAS using exactly one PAV source.
+    Run PanGWAS on one explicitly selected marker source.
 
     Supported sources
     -----------------
     gene
-        GFF/GTF-derived gene PAV matrix.
+        Gene PAV matrix (orthogroups or GFF/GTF gene IDs).
 
     variant
-        Multi-sample-VCF-derived variant PAV matrix. The source VCF may
-        originate from conventional or graph-based genotyping.
+        Allele-level variant matrix from a multi-sample VCF. The source VCF
+        may originate from conventional (linear-reference) or graph-based
+        genotyping; the origin is recorded in the provenance file. With
+        ``site_tests`` (default on for ols/emmax) all alleles of each
+        multi-allelic site are also tested jointly.
+
+    joint
+        SNP, indel and SV alleles from the variant matrix plus gene PAV, in
+        one model with SNP-based kinship (``pangwas_joint``).
     """
 
     step_id = "pangwas"
@@ -1987,6 +2165,15 @@ class PanGWASStep(PipelineStep):
             context
         )
 
+        requested = _normalise_pav_source(
+            context.get_input("pav_source")
+            or pangenome_cfg.get("pav_source")
+        )
+
+        if requested == "joint":
+            self._execute_joint(context, pangenome_cfg)
+            return
+
         source, pav_path = self._resolve_pav_source(
             context,
             pangenome_cfg,
@@ -2088,6 +2275,7 @@ class PanGWASStep(PipelineStep):
         pav = _load_pav_matrix(
             pav_path,
             source=source,
+            allow_dosage=(source == "variant"),
         )
 
         y = load_phenotype(
@@ -2106,6 +2294,23 @@ class PanGWASStep(PipelineStep):
             context=context,
             pangenome_cfg=pangenome_cfg,
         )
+
+        annotation_path = self._variant_annotation_path(context, out_dir)
+        site_tests = _as_bool(
+            context.get_input("site_tests")
+            if context.get_input("site_tests") is not None
+            else pangenome_cfg.get("site_tests", True),
+            "site_tests",
+        )
+
+        if (
+            source == "variant"
+            and site_tests
+            and str(method).lower() in ("ols", "emmax")
+        ):
+            site_map = _load_site_mapping(annotation_path)
+            if site_map:
+                extra["sites"] = site_map
 
         results = _call_run_pangwas(
             pav=pav,
@@ -2146,6 +2351,37 @@ class PanGWASStep(PipelineStep):
             index=False,
         )
 
+        site_table = results.attrs.get("site_tests")
+        if site_table is not None and not site_table.empty:
+            out_sites = out_dir / f"pangwas_{source}_sites.csv"
+            site_table.to_csv(out_sites, index=False)
+            self.add_output("pangwas_site_results", str(out_sites))
+
+        origin = (
+            context.get_input("variant_pav_origin")
+            if source == "variant"
+            else context.get_input("gene_pav_origin")
+        )
+        provenance = _write_provenance(
+            out_dir / f"pangwas_{source}_run.json",
+            {
+                "source": source,
+                "matrix": str(pav_path),
+                "origin": origin,
+                "category": str(category),
+                "method": str(method),
+                "trait": str(trait),
+                "n_samples_matrix": int(pav.shape[0]),
+                "n_markers_matrix": int(pav.shape[1]),
+                "n_markers_tested": int(len(results)),
+                "covariates_file": str(covariates_path) if covariates_path else None,
+                "kinship_file": str(kinship_path) if kinship_path else None,
+                "options": {k: v for k, v in extra.items() if k != "sites"},
+                "site_tests": "sites" in extra,
+                "lmm_null_model": results.attrs.get("lmm_null_model"),
+            },
+        )
+
         self.add_output(
             "pangenome_dir",
             str(out_dir),
@@ -2161,9 +2397,155 @@ class PanGWASStep(PipelineStep):
             source,
         )
 
+        self.add_output(
+            "pangwas_provenance",
+            str(provenance),
+        )
+
         self.result.message = (
-            f"Pan-GWAS completed using {source} PAV "
-            f"with {category}/{method}."
+            f"Pan-GWAS completed using {source} markers"
+            + (f" ({origin})" if origin else "")
+            + f" with {category}/{method}."
+        )
+
+    @staticmethod
+    def _variant_annotation_path(
+        context: PipelineContext,
+        out_dir: Path,
+    ) -> Optional[Path]:
+        given = context.get_input("variant_pav_annotation")
+        if given:
+            return _ensure_existing_file(given, "variant_pav_annotation")
+        default = out_dir / "variant_pav_annotation.tsv"
+        return default if default.exists() else None
+
+    @staticmethod
+    def _matrix_path(
+        context: PipelineContext,
+        out_dir: Path,
+        key: str,
+        default_name: str,
+    ) -> Path:
+        value = context.get_input(key)
+        if not value and (out_dir / default_name).exists():
+            value = out_dir / default_name
+        if not value:
+            raise PangenomePipelineError(
+                f"pav_source='joint' needs {key}; run the corresponding "
+                "matrix step first or supply the file."
+            )
+        return _ensure_existing_file(value, key)
+
+    def _execute_joint(
+        self,
+        context: PipelineContext,
+        pangenome_cfg: Dict[str, Any],
+    ) -> None:
+        out_dir = _output_directory(context)
+
+        variant_path = self._matrix_path(
+            context, out_dir, "variant_pav_matrix", "variant_pav_matrix.csv")
+        annotation_path = self._variant_annotation_path(context, out_dir)
+        if annotation_path is None:
+            raise PangenomePipelineError(
+                "pav_source='joint' needs variant_pav_annotation (written by "
+                "the vcf_pav step) to separate SNPs, indels and SVs."
+            )
+
+        variant = _load_pav_matrix(variant_path, source="variant", allow_dosage=True)
+        annotation = pd.read_csv(annotation_path, sep="\t", dtype={"marker": str})
+        layers: Dict[str, pd.DataFrame] = dict(split_variant_layers(variant, annotation))
+
+        include_gene = _as_bool(pangenome_cfg.get("joint_include_gene_pav", True),
+                                "joint_include_gene_pav")
+        gene_path = None
+        if include_gene:
+            gene_path = self._matrix_path(
+                context, out_dir, "gene_pav_matrix", "gene_pav_matrix.csv")
+            layers["PAV"] = _load_pav_matrix(gene_path, source="gene")
+
+        phenotype = context.get_input("phenotype_file") or context.get_input("phenotype")
+        phenotype_path = _ensure_existing_file(phenotype, "phenotype_file")
+        trait = (context.get_input("trait") or pangenome_cfg.get("trait")
+                 or context.config.get("gwas", {}).get("trait_column"))
+        if not trait:
+            raise ValueError("Missing PanGWAS trait. Set pangenome.trait or gwas.trait_column.")
+        y = load_phenotype(str(phenotype_path), trait=str(trait))
+
+        covariates_file = (context.get_input("covariates_file")
+                           or pangenome_cfg.get("covariates_file"))
+        covariates = (load_covariates(str(_ensure_existing_file(covariates_file, "covariates_file")))
+                      if covariates_file else None)
+        kinship_file = (context.get_input("kinship_file")
+                        or pangenome_cfg.get("kinship_file"))
+        kinship = (_load_external_kinship(str(_ensure_existing_file(kinship_file, "kinship_file")))
+                   if kinship_file else None)
+
+        extra = _pangwas_extra_config(context=context, pangenome_cfg=pangenome_cfg)
+        method = str(context.get_input("joint_method")
+                     or pangenome_cfg.get("joint_method", "lmm")).lower()
+        site_tests = _as_bool(pangenome_cfg.get("site_tests", True), "site_tests")
+
+        kwargs: Dict[str, Any] = dict(
+            covariates=covariates,
+            method=method,
+            kinship=kinship,
+            kinship_layer=pangenome_cfg.get("joint_kinship_layer"),
+            loco=extra.get("loco"),
+            sites=_load_site_mapping(annotation_path) if site_tests and method != "logistic" else None,
+            max_missingness=float(extra.get("max_marker_missingness", 0.20)),
+            min_presence_count=int(extra.get("min_presence_count", 2)),
+            min_absence_count=int(extra.get("min_absence_count", 2)),
+            alpha=float(extra.get("alpha", 0.05)),
+            missing=extra.get("lmm_missing", "mean_impute"),
+        )
+        if method == "logistic":
+            kwargs["firth"] = extra.get("logistic_firth", "fallback")
+            if extra.get("case_value") is not None:
+                kwargs["case_value"] = extra["case_value"]
+
+        results = pangwas_joint(layers, y, **kwargs)
+        if results.empty:
+            raise PangenomePipelineError("Joint PanGWAS returned no marker results.")
+
+        out_csv = out_dir / "pangwas_joint_results.csv"
+        results.to_csv(out_csv, index=False)
+        summary = results.attrs["joint_summary"]
+        out_summary = out_dir / "pangwas_joint_summary.csv"
+        summary.to_csv(out_summary, index=False)
+
+        site_table = results.attrs.get("site_tests")
+        if site_table is not None and not site_table.empty:
+            out_sites = out_dir / "pangwas_joint_sites.csv"
+            site_table.to_csv(out_sites, index=False)
+            self.add_output("pangwas_site_results", str(out_sites))
+
+        provenance = _write_provenance(
+            out_dir / "pangwas_joint_run.json",
+            {
+                "source": "joint",
+                "variant_matrix": str(variant_path),
+                "variant_origin": context.get_input("variant_pav_origin"),
+                "gene_matrix": str(gene_path) if gene_path else None,
+                "gene_origin": context.get_input("gene_pav_origin"),
+                "trait": str(trait),
+                "layers": {k: int(v.shape[1]) for k, v in layers.items()},
+                "covariates_file": str(covariates_file) if covariates_file else None,
+                "kinship_file": str(kinship_file) if kinship_file else None,
+                "joint_model": results.attrs.get("joint_model"),
+                "summary": summary,
+            },
+        )
+
+        self.add_output("pangenome_dir", str(out_dir))
+        self.add_output("pangwas_results", str(out_csv))
+        self.add_output("pangwas_joint_summary", str(out_summary))
+        self.add_output("pangwas_source", "joint")
+        self.add_output("pangwas_provenance", str(provenance))
+        self.result.message = (
+            f"Joint PanGWAS ({method}) completed on "
+            + ", ".join(f"{k}={v.shape[1]}" for k, v in layers.items())
+            + " markers."
         )
 
 
