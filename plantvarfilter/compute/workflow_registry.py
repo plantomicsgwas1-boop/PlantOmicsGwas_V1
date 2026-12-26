@@ -460,10 +460,19 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
         name="Gene PAV Matrix Construction",
         module="plantvarfilter.pangenome_module.pav_matrix_builder",
         category="pangenome",
-        description="Build a gene presence/absence matrix from per-sample GFF/GTF files.",
+        description=(
+            "Build a gene presence/absence and copy-number matrix from "
+            "OrthoFinder orthogroups (recommended), or from per-sample "
+            "GFF/GTF files when all annotations share one gene-ID space."
+        ),
         dependencies=[],
-        required_inputs=["gff_dir"],
+        required_inputs=[],
         optional_inputs=[
+            "orthogroups_file",
+            "orthogroups_unassigned_file",
+            "orthogroup_sample_map",
+            "soft_core_fraction",
+            "gff_dir",
             "pav_input",
             "sample_list",
             "gene_id_field",
@@ -473,6 +482,9 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
         outputs=[
             "pangenome_dir",
             "gene_pav_matrix",
+            "gene_copy_number",
+            "gene_pav_annotation",
+            "gene_pav_origin",
         ],
     ),
 
@@ -482,8 +494,9 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
         module="plantvarfilter.pangenome_module.vcf_pav_builder",
         category="pangenome",
         description=(
-            "Build a binary variant presence/absence matrix from a "
-            "multi-sample VCF while preserving missing genotypes."
+            "Build an allele-level variant matrix (one column per ALT "
+            "allele, SNP/indel/SV classified) from a graph-derived or "
+            "linear-reference multi-sample VCF, preserving missing genotypes."
         ),
         dependencies=[],
         required_inputs=[],
@@ -492,10 +505,15 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
             "vcf",
             "graph_vcf",
             "max_variants",
+            "variant_encoding",
+            "sv_min_length",
         ],
         outputs=[
             "pangenome_dir",
             "variant_pav_matrix",
+            "variant_pav_annotation",
+            "variant_pav_origin",
+            "variant_encoding",
         ],
     ),
 
@@ -505,8 +523,9 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
         module="plantvarfilter.pangenome_module.pangwas_pipeline",
         category="pangenome",
         description=(
-            "Run PanGWAS using one explicitly selected PAV source: "
-            "gene or variant."
+            "Run PanGWAS on one explicitly selected marker source: gene "
+            "PAV, variant alleles (with joint multi-allelic site tests), or "
+            "joint SNP + SV + gene-PAV with SNP-based kinship."
         ),
         dependencies=[],
         required_inputs=["phenotype_file"],
@@ -530,11 +549,22 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
             "reml_log_delta_max",
             "logistic_max_iter",
             "logistic_tolerance",
+            "logistic_firth",
+            "loco",
+            "lmm_missing",
+            "site_tests",
+            "variant_pav_annotation",
+            "variant_pav_origin",
+            "gene_pav_origin",
+            "joint_method",
         ],
         outputs=[
             "pangenome_dir",
             "pangwas_results",
             "pangwas_source",
+            "pangwas_site_results",
+            "pangwas_joint_summary",
+            "pangwas_provenance",
         ],
     ),
 
@@ -875,14 +905,13 @@ def _validate_plink_routes(step_ids: Sequence[str]) -> None:
 
 def _validate_pangwas_route(step_ids: Sequence[str]) -> None:
     """
-    Prevent ambiguous PanGWAS source selection.
+    Validate PanGWAS producer ordering.
 
-    A workflow containing PanGWAS may contain at most one of:
-    - pav_matrix -> gene PAV
-    - vcf_pav    -> variant PAV
-
-    A custom workflow may omit both when an externally generated PAV matrix
-    will be supplied at runtime.
+    A workflow may contain pav_matrix (gene PAV), vcf_pav (variant alleles)
+    or both. With both, PanGWAS needs an explicit pangenome.pav_source
+    ('gene', 'variant' or 'joint'); the PanGWAS step enforces this at run
+    time so that matrix provenance is never ambiguous. A custom workflow may
+    omit both when externally generated matrices are supplied.
     """
 
     if "pangwas" not in step_ids:
@@ -890,12 +919,6 @@ def _validate_pangwas_route(step_ids: Sequence[str]) -> None:
 
     has_gene = "pav_matrix" in step_ids
     has_variant = "vcf_pav" in step_ids
-
-    if has_gene and has_variant:
-        raise WorkflowRegistryError(
-            "Ambiguous PanGWAS workflow: both gene-PAV ('pav_matrix') and "
-            "variant-PAV ('vcf_pav') are present. Select exactly one PAV source."
-        )
 
     if not has_gene and not has_variant:
         return

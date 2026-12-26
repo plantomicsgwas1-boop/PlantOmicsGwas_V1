@@ -248,15 +248,24 @@ def _marker_mask_and_counts(
     max_missingness: float,
     min_presence_count: int,
     min_absence_count: int,
+    binary: bool = True,
 ) -> Tuple[np.ndarray, int, int, float]:
+    """Observed mask, carrier/non-carrier counts and missing rate of a marker.
+
+    With ``binary=False`` (regression models) non-negative allele dosages
+    are accepted; samples with a value above 0 count as carriers.
+    """
     g = pd.to_numeric(marker, errors="coerce").to_numpy(dtype=float)
     valid = np.isfinite(g)
 
-    if np.any(valid & ~np.isin(g, [0.0, 1.0])):
-        raise ValueError(f"Marker '{marker.name}' contains values other than 0, 1 or missing.")
+    if binary:
+        if np.any(valid & ~np.isin(g, [0.0, 1.0])):
+            raise ValueError(f"Marker '{marker.name}' contains values other than 0, 1 or missing.")
+    elif np.any(valid & (g < 0.0)):
+        raise ValueError(f"Marker '{marker.name}' contains negative values.")
 
     missing_rate = float(1.0 - np.mean(valid))
-    present = int(np.sum(g[valid] == 1.0))
+    present = int(np.sum(g[valid] > 0.0))
     absent = int(np.sum(g[valid] == 0.0))
 
     if missing_rate > max_missingness:
@@ -494,13 +503,21 @@ def pangwas_glm_ols(
     min_presence_count: int = 2,
     min_absence_count: int = 2,
     alpha: float = 0.05,
+    sites: Union[None, bool, str, Mapping[str, str]] = None,
 ) -> pd.DataFrame:
+    """Linear regression per marker for a continuous trait.
+
+    With ``sites`` (see :func:`_resolve_sites`) the alleles of each site are
+    also tested jointly by an F-test, so a multi-allelic locus is tested as
+    one allelic series; the site table is in ``result.attrs["site_tests"]``.
+    """
     X, yy, C, _ = _align_inputs(pav, y, covariates)
     rows: List[Dict[str, Any]] = []
 
     for marker in X.columns:
         valid, n1, n0, missing_rate = _marker_mask_and_counts(
-            X[marker], max_missingness, min_presence_count, min_absence_count
+            X[marker], max_missingness, min_presence_count, min_absence_count,
+            binary=False,
         )
 
         if not _passes_marker_qc(
@@ -553,7 +570,27 @@ def pangwas_glm_ols(
             "missing_rate": missing_rate,
         })
 
-    return _finalize_results(rows, alpha)
+    results = _finalize_results(rows, alpha)
+
+    site_of = _resolve_sites([str(m) for m in X.columns], sites)
+    if site_of is not None:
+        tested = {r["marker"]: r["p_value"] for r in rows}
+        site_alleles: Dict[str, List[str]] = {}
+        for m in X.columns:
+            if str(m) in tested and str(m) in site_of:
+                site_alleles.setdefault(site_of[str(m)], []).append(str(m))
+
+        def ols_site(alleles: List[str]) -> Optional[Dict[str, float]]:
+            G = X[alleles].to_numpy(dtype=float)
+            valid = np.all(np.isfinite(G), axis=1)
+            Cv = C[valid] if C is not None else None
+            fixed_v = _prepare_fixed_effects(Cv, int(valid.sum()))
+            return _joint_f_test(yy[valid], fixed_v, np.ones(int(valid.sum())), G[valid])
+
+        results.attrs["site_tests"] = _finalize_sites(
+            _site_rows(site_alleles, tested, ols_site, "ols_site_joint"), alpha)
+
+    return results
 
 
 def _fit_logistic_irls(
@@ -709,7 +746,8 @@ def pangwas_glm_logistic(
 
     for marker in X.columns:
         valid, n1, n0, missing_rate = _marker_mask_and_counts(
-            X[marker], max_missingness, min_presence_count, min_absence_count
+            X[marker], max_missingness, min_presence_count, min_absence_count,
+            binary=False,
         )
 
         if not _passes_marker_qc(
@@ -820,11 +858,11 @@ def compute_kinship_from_pav(
         g = X[marker].to_numpy(dtype=float)
         valid = np.isfinite(g)
 
-        if np.any(valid & ~np.isin(g, [0.0, 1.0])):
-            raise ValueError(f"Marker '{marker}' contains values other than 0, 1 or missing.")
+        if np.any(valid & (g < 0.0)):
+            raise ValueError(f"Marker '{marker}' contains negative values.")
 
         missing_rate = float(1.0 - np.mean(valid))
-        present = int(np.sum(g[valid] == 1.0))
+        present = int(np.sum(g[valid] > 0.0))
         absent = int(np.sum(g[valid] == 0.0))
 
         if not _passes_marker_qc(
@@ -833,18 +871,16 @@ def compute_kinship_from_pav(
         ):
             continue
 
+        # Centre and scale by the observed mean and SD. For 0/1 PAV markers
+        # the SD equals sqrt(p(1-p)); dosage markers (0..ploidy) are allowed.
         p = float(np.mean(g[valid]))
+        scale = float(np.std(g[valid]))
 
-        if p <= 0.0 or p >= 1.0:
+        if not np.isfinite(scale) or scale <= 1e-12:
             continue
 
         g = g.copy()
         g[~valid] = p
-
-        scale = np.sqrt(p * (1.0 - p))
-
-        if not np.isfinite(scale) or scale <= 0:
-            continue
 
         retained.append((g - p) / scale)
 
@@ -1175,6 +1211,115 @@ def _fast_gls_tests(
     return out
 
 
+def _resolve_sites(
+    markers: Sequence[str],
+    sites: Union[None, bool, str, Mapping[str, str]],
+) -> Optional[Dict[str, str]]:
+    """Site of each allele marker.
+
+    ``sites`` may be a mapping marker -> site (the ``site`` column of the
+    VariantPAVBuilder annotation), ``True``/``"auto"`` to take 'CHROM:POS'
+    from marker names, or ``None``/``False`` for no site-level tests.
+    """
+    if sites is None or sites is False:
+        return None
+    if isinstance(sites, Mapping):
+        return {str(m): str(sites[m]) for m in markers if m in sites}
+    if sites is True or str(sites).lower() == "auto":
+        out = {}
+        for m in markers:
+            parts = str(m).split(":")
+            if len(parts) < 2:
+                raise ValueError(f"Cannot derive a site from marker name {m!r}; "
+                                 "pass the marker-to-site mapping instead.")
+            out[str(m)] = ":".join(parts[:2])
+        return out
+    raise ValueError("sites must be a marker-to-site mapping, True/'auto', or None.")
+
+
+def _joint_f_test(
+    y_r: np.ndarray,
+    X_r: np.ndarray,
+    w: np.ndarray,
+    G_r: np.ndarray,
+) -> Optional[Dict[str, float]]:
+    """Joint F-test that all columns of G have zero effect.
+
+    Inputs are already rotated (identity for OLS, the null-model
+    eigenvectors for the mixed model) and ``w`` are the observation weights.
+    Collinear allele columns are handled by testing the column space of G
+    after removing the fixed effects, so df_num is its rank. With a single
+    allele the F statistic equals the square of the per-marker t statistic.
+    """
+    sw = np.sqrt(w)
+    A = X_r * sw[:, None]
+    b = y_r * sw
+    B = G_r * sw[:, None]
+
+    Qx, Rx = np.linalg.qr(A)
+    rank_x = int(np.sum(np.abs(np.diag(Rx)) > 1e-10 * max(1.0, np.abs(Rx).max())))
+    rb = b - Qx @ (Qx.T @ b)
+    RB = B - Qx @ (Qx.T @ B)
+
+    if not np.any(RB):
+        return None
+    Ub, sv, _ = np.linalg.svd(RB, full_matrices=False)
+    keep = sv > 1e-8 * max(float(sv[0]), 1e-300)
+    df_num = int(keep.sum())
+    df_den = len(b) - rank_x - df_num
+    if df_num == 0 or df_den <= 0:
+        return None
+
+    proj = Ub[:, keep].T @ rb
+    ss_model = float(proj @ proj)
+    rss1 = float(rb @ rb) - ss_model
+    if not np.isfinite(rss1) or rss1 <= 0:
+        return None
+
+    f_stat = (ss_model / df_num) / (rss1 / df_den)
+    return {
+        "f_statistic": float(f_stat),
+        "df_num": df_num,
+        "df_den": int(df_den),
+        "p_value": float(f_dist.sf(f_stat, df_num, df_den)),
+    }
+
+
+def _site_rows(
+    site_alleles: Dict[str, List[str]],
+    marker_p: Mapping[str, float],
+    test_fn,
+    method: str,
+    chrom_label: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    rows = []
+    for site, alleles in site_alleles.items():
+        res = test_fn(alleles)
+        if res is None:
+            continue
+        p_alleles = [marker_p[a] for a in alleles if a in marker_p]
+        rows.append({
+            "site": site,
+            "method": method,
+            "p_value": res["p_value"],
+            "f_statistic": res["f_statistic"],
+            "df_num": res["df_num"],
+            "df_den": res["df_den"],
+            "n_alleles_tested": len(alleles),
+            "alleles": ";".join(alleles),
+            "min_allele_p": float(min(p_alleles)) if p_alleles else np.nan,
+            **({"loco_chromosome": chrom_label} if chrom_label else {}),
+        })
+    return rows
+
+
+def _finalize_sites(rows: List[Dict[str, Any]], alpha: float) -> pd.DataFrame:
+    if not rows:
+        return _adjust_pvalues(pd.DataFrame(columns=["site", "p_value"]), alpha)
+    df = _adjust_pvalues(pd.DataFrame(rows), alpha)
+    return df.sort_values("p_value", na_position="last").reset_index(drop=True)
+
+
 def _marker_chromosomes(
     markers: Sequence[str],
     marker_chromosomes: Optional[Mapping[str, str]],
@@ -1202,8 +1347,14 @@ def pangwas_lmm_emmax(
     loco: Optional[bool] = None,
     marker_chromosomes: Optional[Mapping[str, str]] = None,
     missing: str = "mean_impute",
+    sites: Union[None, bool, str, Mapping[str, str]] = None,
 ) -> pd.DataFrame:
     """EMMAX-style mixed-model association for PAV markers.
+
+    With ``sites`` (see :func:`_resolve_sites`) the alleles of each site are
+    also tested jointly by a GLS F-test under the same null model (and the
+    same LOCO kinship), so a multi-allelic locus is tested as one allelic
+    series; the site table is in ``result.attrs["site_tests"]``.
 
     Missing marker values: with ``missing="mean_impute"`` (default, as in
     GEMMA) they are replaced by the marker's mean among observed samples and
@@ -1239,7 +1390,8 @@ def pangwas_lmm_emmax(
     passing: List[Tuple[str, np.ndarray, int, int, float]] = []
     for marker in X.columns:
         valid, n1, n0, missing_rate = _marker_mask_and_counts(
-            X[marker], max_missingness, min_presence_count, min_absence_count
+            X[marker], max_missingness, min_presence_count, min_absence_count,
+            binary=False,
         )
         if _passes_marker_qc(n1, n0, missing_rate, max_missingness,
                              min_presence_count, min_absence_count):
@@ -1257,7 +1409,9 @@ def pangwas_lmm_emmax(
         groups = {"__all__": passing}
 
     rows: List[Dict[str, Any]] = []
+    site_rows: List[Dict[str, Any]] = []
     null_summaries: Dict[str, Dict[str, float]] = {}
+    site_of = _resolve_sites([str(m) for m in X.columns], sites)
 
     for chrom, items in groups.items():
         if loco:
@@ -1308,6 +1462,37 @@ def pangwas_lmm_emmax(
                 yy[valid], fixed[valid], X[name].to_numpy(dtype=float)[valid],
                 None, delta, eig=eig_cache[key])
 
+        if site_of is not None:
+            U = null_model["eigenvectors"]
+            w_full = 1.0 / (null_model["eigenvalues"] + delta)
+            Uy, UX = U.T @ yy, U.T @ fixed
+            tested = {n: t["p_value"] for n, t in tests.items()
+                      if t is not None and np.isfinite(t["p_value"])}
+            site_alleles: Dict[str, List[str]] = {}
+            for name, *_ in items:
+                if name in tested and name in site_of:
+                    site_alleles.setdefault(site_of[name], []).append(name)
+
+            def lmm_site(alleles: List[str]) -> Optional[Dict[str, float]]:
+                G = X[alleles].to_numpy(dtype=float)
+                if missing == "mean_impute" or np.all(np.isfinite(G)):
+                    if np.isnan(G).any():
+                        G = np.where(np.isnan(G), np.nanmean(G, axis=0), G)
+                    return _joint_f_test(Uy, UX, w_full, U.T @ G)
+                valid = np.all(np.isfinite(G), axis=1)
+                key = np.packbits(valid).tobytes()
+                if key not in eig_cache:
+                    eig_cache[key] = np.linalg.eigh(K[np.ix_(valid, valid)])
+                s_v, U_v = eig_cache[key]
+                w_v = 1.0 / (np.clip(s_v, 0.0, None) + delta)
+                return _joint_f_test(U_v.T @ yy[valid], U_v.T @ fixed[valid], w_v,
+                                     U_v.T @ G[valid])
+
+            site_rows.extend(_site_rows(
+                site_alleles, tested, lmm_site,
+                "emmax_reml_loco_site_joint" if loco else "emmax_reml_site_joint",
+                chrom if loco else None))
+
         for name, valid, n1, n0, missing_rate in items:
             test = tests.get(name)
             if test is None or not np.isfinite(test["p_value"]):
@@ -1343,7 +1528,249 @@ def pangwas_lmm_emmax(
         "loco": bool(loco),
         "per_chromosome": null_summaries if loco else None,
     }
+    if site_of is not None:
+        results.attrs["site_tests"] = _finalize_sites(site_rows, alpha)
 
+    return results
+
+
+# ======================================================================
+# Joint SNP + SV + gene-PAV association
+# ======================================================================
+
+LAYER_OF_CLASS = {"SNP": "SNP", "MNP": "SNP", "INDEL": "INDEL", "SV": "SV",
+                  "MULTI": "SNP", "PAV": "PAV"}
+
+
+def split_variant_layers(
+    matrix: pd.DataFrame,
+    annotation: pd.DataFrame,
+) -> Dict[str, pd.DataFrame]:
+    """Split a VariantPAVBuilder matrix into SNP, INDEL and SV layers.
+
+    Uses the ``variant_class`` column of the builder annotation (MNPs are
+    counted with SNPs). Layers without markers are omitted.
+    """
+    if "marker" not in annotation.columns or "variant_class" not in annotation.columns:
+        raise ValueError("annotation needs 'marker' and 'variant_class' columns.")
+    layer = annotation.set_index("marker")["variant_class"].map(
+        lambda c: LAYER_OF_CLASS.get(str(c), str(c)))
+    out: Dict[str, pd.DataFrame] = {}
+    for name in ("SNP", "INDEL", "SV"):
+        cols = [c for c in matrix.columns if layer.get(c) == name]
+        if cols:
+            out[name] = matrix[cols]
+    return out
+
+
+def _lambda_gc(p: np.ndarray) -> float:
+    from scipy.stats import chi2 as _chi2
+    p = np.asarray(p, dtype=float)
+    p = p[np.isfinite(p) & (p > 0) & (p <= 1)]
+    if p.size == 0:
+        return float("nan")
+    return float(np.median(_chi2.isf(p, 1)) / _chi2.ppf(0.5, 1))
+
+
+def pangwas_joint(
+    layers: Mapping[str, pd.DataFrame],
+    y: pd.Series,
+    covariates: Optional[pd.DataFrame] = None,
+    method: str = "lmm",
+    kinship: Optional[Union[pd.DataFrame, np.ndarray]] = None,
+    kinship_layer: Optional[str] = None,
+    loco: Optional[bool] = None,
+    marker_chromosomes: Optional[Mapping[str, str]] = None,
+    sites: Union[None, bool, str, Mapping[str, str]] = None,
+    max_missingness: float = 0.20,
+    min_presence_count: int = 2,
+    min_absence_count: int = 2,
+    alpha: float = 0.05,
+    missing: str = "mean_impute",
+    log: LogFn = None,
+    **method_kwargs: Any,
+) -> pd.DataFrame:
+    """Association scan over several marker types in one model framework.
+
+    ``layers`` maps a marker type to a samples x markers matrix, for example
+    ``{"SNP": snps, "SV": sv_alleles, "PAV": orthogroup_pav}`` (see
+    :func:`split_variant_layers`). All layers are analysed on the same
+    samples, covariates and null model, so SNP, SV and gene-PAV results are
+    directly comparable.
+
+    ``method="lmm"`` (default): one kinship matrix is built from
+    ``kinship_layer`` (SNP when present, otherwise the first layer) and
+    used for every marker type, so PAV and SV tests are corrected for the
+    genome-wide relatedness estimated from SNPs. With LOCO (default when
+    markers carry chromosomes) markers on each chromosome are tested
+    against a kinship from the kinship-layer markers on the other
+    chromosomes; markers without a position (orthogroups) use the
+    genome-wide kinship. ``method="ols"`` or ``"logistic"`` fit fixed-effect
+    models (use PCs as covariates for structure).
+
+    The result has a ``marker_type`` column, multiple-testing adjustments
+    over all markers (``p_bonferroni``, ``p_fdr_bh``) and within each marker
+    type (``*_within_type``). ``attrs["joint_summary"]`` gives, per type,
+    the number of tests, FDR hits, the smallest p-value and lambda_GC.
+    """
+    method = str(method).lower()
+    if method not in ("lmm", "ols", "logistic"):
+        raise ValueError("method must be 'lmm', 'ols' or 'logistic'.")
+    if not layers:
+        raise ValueError("At least one marker layer is required.")
+
+    # --- align samples -------------------------------------------------
+    ids = None
+    for name, mat in layers.items():
+        if not isinstance(mat, pd.DataFrame) or mat.empty:
+            raise ValueError(f"Layer '{name}' must be a non-empty DataFrame.")
+        idx = set(mat.index.astype(str))
+        ids = idx if ids is None else ids & idx
+    yv = y.copy()
+    yv.index = yv.index.astype(str)
+    ids &= set(yv.dropna().index)
+    if covariates is not None:
+        cv = covariates.copy()
+        cv.index = cv.index.astype(str)
+        ids &= set(cv.dropna().index)
+    order = [i for i in yv.index if i in ids]
+    if len(order) < 10:
+        raise PanGWASError(f"Only {len(order)} samples are shared by all layers and the phenotype.")
+    dropped = len(yv.dropna()) - len(order)
+    if dropped:
+        _emit(log, f"[panGWAS-joint] {dropped} phenotyped samples are missing from "
+                   "at least one layer and were excluded.")
+
+    blocks, marker_type = [], {}
+    for name, mat in layers.items():
+        m = mat.copy()
+        m.index = m.index.astype(str)
+        m.columns = m.columns.astype(str)
+        clash = [c for c in m.columns if c in marker_type]
+        if clash:
+            raise ValueError(f"Marker names repeated across layers: {clash[:5]}. "
+                             "Marker names must be unique.")
+        marker_type.update({c: str(name) for c in m.columns})
+        blocks.append(m.loc[order])
+    X = pd.concat(blocks, axis=1)
+    y_al = yv.loc[order]
+    cov_al = cv.loc[order] if covariates is not None else None
+
+    common = dict(max_missingness=max_missingness, min_presence_count=min_presence_count,
+                  min_absence_count=min_absence_count, alpha=alpha)
+
+    # --- chromosomes -----------------------------------------------------
+    def chrom(m: str) -> Optional[str]:
+        if marker_chromosomes is not None and m in marker_chromosomes:
+            return str(marker_chromosomes[m])
+        if ":" in m and m.split(":", 1)[0]:
+            return m.split(":", 1)[0]
+        return None
+
+    chrom_of = {m: chrom(m) for m in X.columns}
+    site_map = _resolve_sites([m for m in X.columns if chrom_of[m]], sites) if sites else None
+
+    null_info: Dict[str, Any] = {}
+    site_tables: List[pd.DataFrame] = []
+
+    if method == "lmm":
+        klayer = kinship_layer or ("SNP" if "SNP" in layers else next(iter(layers)))
+        if klayer not in layers:
+            raise ValueError(f"kinship_layer '{klayer}' is not one of the layers.")
+        kmark = [c for c in X.columns if marker_type[c] == klayer]
+        kchroms = {chrom_of[c] for c in kmark if chrom_of[c]}
+        if loco is None:
+            loco = kinship is None and len(kchroms) >= 2
+        elif loco and kinship is not None:
+            _emit(log, "[panGWAS-joint] LOCO ignored: an external kinship matrix was supplied.")
+            loco = False
+        elif loco and len(kchroms) < 2:
+            raise ValueError("LOCO needs kinship-layer markers on at least two chromosomes.")
+
+        kin_kw = dict(max_missingness=max_missingness, min_presence_count=min_presence_count,
+                      min_absence_count=min_absence_count)
+        K_full = kinship if kinship is not None else compute_kinship_from_pav(X[kmark], **kin_kw)
+
+        groups: Dict[str, List[str]] = {}
+        for m in X.columns:
+            key = chrom_of[m] if (loco and chrom_of[m] in kchroms) else "__genome__"
+            groups.setdefault(key, []).append(m)
+
+        parts = []
+        for key, markers in groups.items():
+            if key == "__genome__":
+                K = K_full
+            else:
+                other = [c for c in kmark if chrom_of[c] != key]
+                K = compute_kinship_from_pav(X[other], **kin_kw)
+            group_sites = ({m: site_map[m] for m in markers if m in site_map}
+                           if site_map else None)
+            res = pangwas_lmm_emmax(
+                X[markers], y_al, covariates=cov_al, kinship=K, loco=False,
+                missing=missing, sites=group_sites or None, log=log, **common)
+            if key != "__genome__":
+                res["method"] = "emmax_reml_loco"
+            null_info[key] = res.attrs.get("lmm_null_model", {})
+            st = res.attrs.get("site_tests")
+            if st is not None and not st.empty:
+                if key != "__genome__":
+                    st = st.assign(method="emmax_reml_loco_site_joint")
+                site_tables.append(st)
+            parts.append(res)
+        results = pd.concat(parts, ignore_index=True)
+    else:
+        loco = False
+        if method == "ols":
+            results = pangwas_glm_ols(X, y_al, covariates=cov_al, sites=site_map, **common)
+        else:
+            results = pangwas_glm_logistic(X, y_al, covariates=cov_al, **common, **method_kwargs)
+        st = results.attrs.get("site_tests")
+        if st is not None and not st.empty:
+            site_tables.append(st)
+
+    # --- combine and adjust ---------------------------------------------
+    adj_cols = ["p_bonferroni", "p_fdr_bh", "significant_bonferroni", "significant_fdr"]
+    results = results.drop(columns=[c for c in adj_cols if c in results.columns])
+    results.insert(1, "marker_type", results["marker"].map(marker_type))
+    results.insert(2, "chrom", results["marker"].map(chrom_of))
+    results = _adjust_pvalues(results.reset_index(drop=True), alpha)
+
+    for col in ("p_bonferroni_within_type", "p_fdr_bh_within_type"):
+        results[col] = np.nan
+    results["significant_fdr_within_type"] = False
+    summary = []
+    for t, idx in results.groupby("marker_type").groups.items():
+        sub = _adjust_pvalues(results.loc[idx, ["p_value"]], alpha)
+        results.loc[idx, "p_bonferroni_within_type"] = sub["p_bonferroni"].to_numpy()
+        results.loc[idx, "p_fdr_bh_within_type"] = sub["p_fdr_bh"].to_numpy()
+        results.loc[idx, "significant_fdr_within_type"] = sub["significant_fdr"].to_numpy()
+        p = results.loc[idx, "p_value"].to_numpy(dtype=float)
+        summary.append({
+            "marker_type": t,
+            "n_markers_input": int(sum(1 for v in marker_type.values() if v == t)),
+            "n_tested": int(len(idx)),
+            "n_significant_fdr_within_type": int(sub["significant_fdr"].sum()),
+            "min_p": float(np.nanmin(p)) if len(p) else np.nan,
+            "lambda_gc": _lambda_gc(p),
+        })
+
+    results = results.sort_values("p_value", na_position="last").reset_index(drop=True)
+    results.attrs["joint_summary"] = pd.DataFrame(summary)
+    results.attrs["joint_model"] = {
+        "method": method,
+        "layers": list(layers),
+        "n_samples": len(order),
+        "kinship_layer": (kinship_layer or ("SNP" if "SNP" in layers else next(iter(layers))))
+        if method == "lmm" else None,
+        "kinship_source": ("external" if kinship is not None else "kinship_layer")
+        if method == "lmm" else None,
+        "loco": bool(loco),
+        "null_models": null_info or None,
+    }
+    if site_tables:
+        sites_df = pd.concat(site_tables, ignore_index=True)
+        sites_df = sites_df.drop(columns=[c for c in adj_cols if c in sites_df.columns])
+        results.attrs["site_tests"] = _finalize_sites(sites_df.to_dict("records"), alpha)
     return results
 
 
@@ -1404,6 +1831,7 @@ def run_pangwas(
                 pav,
                 y,
                 covariates=covariates,
+                sites=extra.get("sites", None),
                 **common,
             )
 
@@ -1435,6 +1863,7 @@ def run_pangwas(
             loco=extra.get("loco", None),
             marker_chromosomes=extra.get("marker_chromosomes", None),
             missing=str(extra.get("lmm_missing", "mean_impute")),
+            sites=extra.get("sites", None),
             **common,
         )
 
