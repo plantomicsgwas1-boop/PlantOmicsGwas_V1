@@ -513,8 +513,14 @@ class GWAS:
             if kinship_path:
                 if not os.path.isfile(kinship_path):
                     raise FileNotFoundError(f"Kinship file not found: {kinship_path}")
-                kwargs["K0"] = self._load_kinship_with_iids(kinship_path, bed_fixed.iid)
-                _emit(add_log, "[LMM] Using validated external kinship matrix.")
+                from pysnptools.kernelreader import KernelData
+                # FaST-LMM needs a KernelData (matrix + sample IDs), not a bare array.
+                kwargs["K0"] = KernelData(
+                    iid=bed_fixed.iid,
+                    val=self._load_kinship_with_iids(kinship_path, bed_fixed.iid))
+                kwargs["leave_out_one_chrom"] = False
+                _emit(add_log, "[LMM] Using validated external kinship matrix "
+                               "(one genome-wide matrix, no leave-one-chromosome-out).")
             df = single_snp(bed_fixed, pheno, output_file_name=gwas_result_name,
                             covar=cov_file if cov_file else None, GB_goal=gb_goal, **kwargs)
         elif algorithm == "Linear regression":

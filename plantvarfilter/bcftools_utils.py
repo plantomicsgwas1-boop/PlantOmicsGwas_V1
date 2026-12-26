@@ -475,7 +475,7 @@ class BCFtools:
 
         Example result:
 
-            FMT/DP<5 || FMT/GQ<20
+            (FMT/DP<5) | (FMT/GQ<20)
 
         No thresholds are hard-coded: the calling workflow/user decides them.
         """
@@ -515,7 +515,9 @@ class BCFtools:
         if not expressions:
             return None
 
-        return " || ".join(f"({expression})" for expression in expressions)
+        # Single "|" is the per-sample OR in bcftools expressions. "||" is a
+        # site-level OR: one failing sample would mask every genotype at the site.
+        return " | ".join(f"({expression})" for expression in expressions)
 
     # ------------------------------------------------------------------
     # Main preprocessing

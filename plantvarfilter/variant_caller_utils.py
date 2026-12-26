@@ -659,11 +659,15 @@ class VariantCaller:
             # Build bcftools call command
             # ----------------------------------------------------------
 
+            # FORMAT/GQ is not written by bcftools call unless requested;
+            # it is needed for genotype-quality masking in vcf-prep.
             call_cmd: List[str] = [
                 self.bcftools,
                 "call",
                 "-m",
                 "-v",
+                "-a",
+                "FORMAT/GQ",
                 "--ploidy",
                 str(ploidy),
                 "-Oz",
