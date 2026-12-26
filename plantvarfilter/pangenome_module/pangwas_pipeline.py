@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize_scalar
 from scipy.stats import f as f_dist
-from scipy.stats import fisher_exact, mannwhitneyu, norm, t as t_dist, ttest_ind
+from scipy.stats import chi2, fisher_exact, mannwhitneyu, norm, t as t_dist, ttest_ind
 
 
 LogFn = Optional[Callable[[str], None]]
@@ -603,6 +603,80 @@ def _fit_logistic_irls(
     return beta, hessian, converged
 
 
+def _firth_penalized_loglik(D: np.ndarray, y: np.ndarray, beta: np.ndarray) -> float:
+    eta = np.clip(D @ beta, -35.0, 35.0)
+    mu = 1.0 / (1.0 + np.exp(-eta))
+    W = mu * (1.0 - mu)
+    sign, logdet = np.linalg.slogdet(D.T @ (D * W[:, None]))
+    if sign <= 0:
+        return -np.inf
+    ll = float(np.sum(y * eta - np.logaddexp(0.0, eta)))
+    return ll + 0.5 * float(logdet)
+
+
+def _fit_firth(
+    D: np.ndarray,
+    y: np.ndarray,
+    fixed_zero: Optional[int] = None,
+    max_iter: int = 100,
+    tolerance: float = 1e-8,
+) -> Tuple[np.ndarray, float, np.ndarray, bool]:
+    """Firth (1993) bias-reduced logistic regression.
+
+    Maximises l(b) + 0.5 log|I(b)| by Newton steps on the modified score
+    X'(y - mu + h(0.5 - mu)) with step halving. With ``fixed_zero`` the
+    coefficient at that index is held at 0 while the penalty still uses the
+    full design, which is the restricted fit of the penalized likelihood-ratio
+    test (Heinze & Schemper 2002, as in R logistf).
+    Returns (beta, penalized loglik, covariance, converged).
+    """
+    p = D.shape[1]
+    free = np.array([j for j in range(p) if j != fixed_zero])
+    beta = np.zeros(p, dtype=float)
+    pll = _firth_penalized_loglik(D, y, beta)
+    converged = False
+
+    for _ in range(max_iter):
+        eta = np.clip(D @ beta, -35.0, 35.0)
+        mu = 1.0 / (1.0 + np.exp(-eta))
+        W = mu * (1.0 - mu)
+        info = D.T @ (D * W[:, None])
+        try:
+            info_inv = np.linalg.inv(info)
+        except np.linalg.LinAlgError:
+            break
+        h = np.einsum("ij,jk,ik->i", D, info_inv, D) * W
+        score = D.T @ (y - mu + h * (0.5 - mu))
+        try:
+            step_free = np.linalg.solve(info[np.ix_(free, free)], score[free])
+        except np.linalg.LinAlgError:
+            break
+        step_free = np.clip(step_free, -5.0, 5.0)
+
+        t = 1.0
+        while True:
+            cand = beta.copy()
+            cand[free] += t * step_free
+            pll_new = _firth_penalized_loglik(D, y, cand)
+            if pll_new >= pll - 1e-12 or t < 1e-4:
+                break
+            t *= 0.5
+
+        beta, pll_old, pll = cand, pll, pll_new
+        if np.max(np.abs(t * step_free)) < tolerance or abs(pll - pll_old) < tolerance * 1e-2:
+            converged = np.all(np.isfinite(beta))
+            break
+
+    eta = np.clip(D @ beta, -35.0, 35.0)
+    mu = 1.0 / (1.0 + np.exp(-eta))
+    info = D.T @ (D * (mu * (1.0 - mu))[:, None])
+    try:
+        cov = np.linalg.inv(info)
+    except np.linalg.LinAlgError:
+        cov = np.full((p, p), np.nan)
+    return beta, float(pll), cov, bool(converged)
+
+
 def pangwas_glm_logistic(
     pav: pd.DataFrame,
     y: pd.Series,
@@ -614,7 +688,21 @@ def pangwas_glm_logistic(
     alpha: float = 0.05,
     max_iter: int = 100,
     tolerance: float = 1e-8,
+    firth: str = "fallback",
 ) -> pd.DataFrame:
+    """Logistic regression per PAV marker for a binary trait.
+
+    ``firth="fallback"`` (default, as PLINK2 ``firth-fallback``): markers whose
+    ordinary maximum-likelihood fit fails (no convergence, quasi-/complete
+    separation, |beta| > 20) are refitted with Firth's penalized likelihood
+    and tested by the penalized likelihood-ratio test instead of being
+    dropped. ``"always"`` uses Firth for every marker; ``"never"`` keeps the
+    old behaviour and drops failed markers. The ``firth`` column records
+    which fit was used.
+    """
+    if firth not in ("fallback", "always", "never"):
+        raise ValueError("firth must be 'fallback', 'always' or 'never'.")
+
     X, yy_raw, C, _ = _align_inputs(pav, y, covariates)
     yy, resolved_case = _binary_case_vector(yy_raw, case_value)
     rows: List[Dict[str, Any]] = []
@@ -642,31 +730,51 @@ def pangwas_glm_logistic(
         if np.linalg.matrix_rank(D) < D.shape[1]:
             continue
 
-        beta, hessian, converged = _fit_logistic_irls(
-            D, yv, max_iter=max_iter, tolerance=tolerance
-        )
-
         marker_index = D.shape[1] - 1
+        use_firth = firth == "always"
+        result = None
 
-        if not converged:
+        if not use_firth:
+            beta, hessian, converged = _fit_logistic_irls(
+                D, yv, max_iter=max_iter, tolerance=tolerance
+            )
+            ok = (
+                converged
+                and np.max(np.abs(beta)) <= 20.0
+                and np.linalg.matrix_rank(hessian) == hessian.shape[0]
+            )
+            if ok:
+                variance = np.linalg.inv(hessian)[marker_index, marker_index]
+                ok = bool(np.isfinite(variance) and variance > 0)
+            if ok:
+                se = float(np.sqrt(variance))
+                effect = float(beta[marker_index])
+                statistic = effect / se
+                p = float(2.0 * norm.sf(abs(statistic)))
+                result = (effect, se, float(statistic), p)
+            elif firth == "fallback":
+                use_firth = True
+
+        if use_firth:
+            beta, pll_full, cov, conv_full = _fit_firth(
+                D, yv, max_iter=max_iter, tolerance=tolerance
+            )
+            _, pll_null, _, conv_null = _fit_firth(
+                D, yv, fixed_zero=marker_index, max_iter=max_iter, tolerance=tolerance
+            )
+            variance = cov[marker_index, marker_index]
+            if conv_full and conv_null and np.isfinite(variance) and variance > 0:
+                effect = float(beta[marker_index])
+                se = float(np.sqrt(variance))
+                lrt = max(0.0, 2.0 * (pll_full - pll_null))
+                p = float(chi2.sf(lrt, 1))
+                statistic = float(np.sign(effect) * np.sqrt(lrt))
+                result = (effect, se, statistic, p)
+
+        if result is None:
             continue
 
-        if np.max(np.abs(beta)) > 20.0:
-            continue
-
-        if np.linalg.matrix_rank(hessian) < hessian.shape[0]:
-            continue
-
-        covb = np.linalg.inv(hessian)
-        variance = covb[marker_index, marker_index]
-
-        if not np.isfinite(variance) or variance <= 0:
-            continue
-
-        se = float(np.sqrt(variance))
-        effect = float(beta[marker_index])
-        statistic = effect / se
-        p = float(2.0 * norm.sf(abs(statistic)))
+        effect, se, statistic, p = result
 
         odds_ratio = float(np.exp(np.clip(effect, -700.0, 700.0)))
 
@@ -686,6 +794,7 @@ def pangwas_glm_logistic(
             "missing_rate": missing_rate,
             "case_value": resolved_case,
             "converged": True,
+            "firth": bool(use_firth),
         })
 
     return _finalize_results(rows, alpha)
@@ -937,6 +1046,7 @@ def _gls_marker_test(
     marker: np.ndarray,
     K: np.ndarray,
     delta: float,
+    eig: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Optional[Dict[str, float]]:
     n = len(y)
     D0 = fixed
@@ -950,7 +1060,10 @@ def _gls_marker_test(
     if df1 <= 0:
         return None
 
-    w, U = np.linalg.eigh(K)
+    if eig is None:
+        w, U = np.linalg.eigh(K)
+    else:
+        w, U = eig
     w = np.clip(w, 0.0, None)
     d = w + delta
 
@@ -1005,6 +1118,76 @@ def _gls_marker_test(
     }
 
 
+def _fast_gls_tests(
+    null_model: Dict[str, Any],
+    y: np.ndarray,
+    fixed: np.ndarray,
+    G: np.ndarray,
+) -> List[Optional[Dict[str, float]]]:
+    """GLS F-tests for many complete markers that share one null model.
+
+    Reuses the null-model eigendecomposition (K = U diag(s) U') instead of
+    decomposing K once per marker. By the Frisch-Waugh-Lovell theorem, with
+    weights W = diag(1 / (s + delta)) in the rotated space and the marker
+    residualised on the fixed effects under W, the effect, standard error,
+    residual sum of squares and F statistic equal those of the full GLS fit
+    done by _gls_marker_test.
+    """
+    U = null_model["eigenvectors"]
+    d = null_model["eigenvalues"] + null_model["delta"]
+    w = 1.0 / d
+
+    Uy = U.T @ y
+    UX = U.T @ fixed
+    UG = U.T @ G
+
+    XtWX_inv = np.linalg.inv(UX.T @ (UX * w[:, None]))
+    beta0 = XtWX_inv @ (UX.T @ (Uy * w))
+    r_y = Uy - UX @ beta0
+    rss0 = float(np.sum(w * r_y * r_y))
+
+    # residualise every marker on the fixed effects (GLS)
+    R = UG - UX @ (XtWX_inv @ (UX.T @ (UG * w[:, None])))
+    gwg = np.sum(R * R * w[:, None], axis=0)
+    gwy = R.T @ (r_y * w)
+
+    n, k = fixed.shape
+    df1 = n - k - 1
+    scale = max(float(np.max(gwg)), 1.0)
+    out: List[Optional[Dict[str, float]]] = []
+    for j in range(G.shape[1]):
+        if df1 <= 0 or gwg[j] <= 1e-10 * scale:  # marker collinear with fixed effects
+            out.append(None)
+            continue
+        effect = gwy[j] / gwg[j]
+        rss1 = rss0 - gwy[j] * effect
+        if not np.isfinite(rss1) or rss1 <= 0:
+            out.append(None)
+            continue
+        f_stat = max(rss0 - rss1, 0.0) / (rss1 / df1)
+        out.append({
+            "effect": float(effect),
+            "se": float(np.sqrt((rss1 / df1) / gwg[j])),
+            "f_statistic": float(f_stat),
+            "p_value": float(f_dist.sf(f_stat, 1, df1)),
+            "df_den": int(df1),
+        })
+    return out
+
+
+def _marker_chromosomes(
+    markers: Sequence[str],
+    marker_chromosomes: Optional[Mapping[str, str]],
+) -> Optional[Dict[str, str]]:
+    """Chromosome of each marker, from a mapping or from 'CHROM:POS...' IDs."""
+    if marker_chromosomes is not None:
+        return {str(m): str(marker_chromosomes[m]) for m in markers if m in marker_chromosomes}
+    ids = [str(m) for m in markers]
+    if ids and all(":" in m and m.split(":", 1)[0] for m in ids):
+        return {m: m.split(":", 1)[0] for m in ids}
+    return None
+
+
 def pangwas_lmm_emmax(
     pav: pd.DataFrame,
     y: pd.Series,
@@ -1016,95 +1199,149 @@ def pangwas_lmm_emmax(
     alpha: float = 0.05,
     log_delta_bounds: Tuple[float, float] = (-12.0, 12.0),
     log: LogFn = None,
+    loco: Optional[bool] = None,
+    marker_chromosomes: Optional[Mapping[str, str]] = None,
+    missing: str = "mean_impute",
 ) -> pd.DataFrame:
+    """EMMAX-style mixed-model association for PAV markers.
+
+    Missing marker values: with ``missing="mean_impute"`` (default, as in
+    GEMMA) they are replaced by the marker's mean among observed samples and
+    every marker is tested on the same samples, so all tests reuse one
+    eigendecomposition. ``missing="exact"`` drops the samples missing for each
+    marker and refits on the matching sub-kinship (slower; one
+    eigendecomposition per distinct missingness pattern).
+
+    Kinship is computed from the PAV markers unless supplied. With LOCO
+    (leave one chromosome out) the markers of each chromosome are tested
+    against a kinship matrix built from the other chromosomes, so a marker
+    never contributes to the relationship matrix it is tested against.
+    LOCO needs marker chromosomes (``marker_chromosomes`` or IDs of the form
+    'CHROM:POS...') and is on by default when they are available and kinship
+    is computed internally. It is not used with an external kinship matrix.
+    """
+    if missing not in ("mean_impute", "exact"):
+        raise ValueError("missing must be 'mean_impute' or 'exact'.")
+
     X, yy, C, sample_ids = _align_inputs(pav, y, covariates)
     fixed = _prepare_fixed_effects(C, len(yy))
 
-    K = _prepare_kinship(
-        kinship,
-        X,
-        sample_ids,
-        max_missingness=max_missingness,
-        min_presence_count=min_presence_count,
-        min_absence_count=min_absence_count,
-    )
+    chrom_of = None if kinship is not None else _marker_chromosomes(X.columns, marker_chromosomes)
+    if loco is None:
+        loco = chrom_of is not None
+    elif loco and kinship is not None:
+        _emit(log, "[panGWAS] LOCO ignored: an external kinship matrix was supplied.")
+        loco = False
+    elif loco and chrom_of is None:
+        raise ValueError("LOCO requires marker chromosomes (mapping or 'CHROM:POS' marker IDs).")
 
-    null_model = _estimate_reml_delta(
-        K,
-        yy,
-        fixed,
-        log_delta_bounds=log_delta_bounds,
-    )
-
-    delta = null_model["delta"]
-
-    _emit(
-        log,
-        "[panGWAS] EMMAX-style null model fitted: "
-        f"delta={delta:.6g}, sigma_g2={null_model['sigma_g2']:.6g}, "
-        f"sigma_e2={null_model['sigma_e2']:.6g}",
-    )
-
-    rows: List[Dict[str, Any]] = []
-
+    # Marker QC once.
+    passing: List[Tuple[str, np.ndarray, int, int, float]] = []
     for marker in X.columns:
         valid, n1, n0, missing_rate = _marker_mask_and_counts(
             X[marker], max_missingness, min_presence_count, min_absence_count
         )
+        if _passes_marker_qc(n1, n0, missing_rate, max_missingness,
+                             min_presence_count, min_absence_count):
+            passing.append((str(marker), valid, n1, n0, missing_rate))
 
-        if not _passes_marker_qc(
-            n1, n0, missing_rate, max_missingness, min_presence_count, min_absence_count
-        ):
-            continue
+    if loco:
+        groups: Dict[str, List[Tuple[str, np.ndarray, int, int, float]]] = {}
+        for item in passing:
+            groups.setdefault(chrom_of[item[0]], []).append(item)
+        if len(groups) < 2:
+            _emit(log, "[panGWAS] LOCO needs markers on at least two chromosomes; using one kinship.")
+            loco = False
 
-        g_full = X[marker].to_numpy(dtype=float)
+    if not loco:
+        groups = {"__all__": passing}
 
-        if np.all(valid):
-            yv = yy
-            Cv = fixed
-            Kv = K
-            gv = g_full
+    rows: List[Dict[str, Any]] = []
+    null_summaries: Dict[str, Dict[str, float]] = {}
+
+    for chrom, items in groups.items():
+        if loco:
+            other = [m for m in X.columns if chrom_of.get(str(m)) != chrom]
+            K = _prepare_kinship(None, X[other], sample_ids, max_missingness,
+                                 min_presence_count, min_absence_count)
         else:
-            yv = yy[valid]
-            Cv = fixed[valid]
-            Kv = K[np.ix_(valid, valid)]
-            gv = g_full[valid]
+            K = _prepare_kinship(kinship, X, sample_ids, max_missingness,
+                                 min_presence_count, min_absence_count)
 
-            if len(yv) <= Cv.shape[1] + 1:
-                continue
-
-        test = _gls_marker_test(yv, Cv, gv, Kv, delta)
-
-        if test is None or not np.isfinite(test["p_value"]):
-            continue
-
-        rows.append({
-            "marker": str(marker),
-            "method": "emmax_reml",
-            "p_value": test["p_value"],
-            "effect": test["effect"],
-            "effect_type": "beta",
-            "beta": test["effect"],
-            "se": test["se"],
-            "statistic": test["f_statistic"],
-            "df": test["df_den"],
-            "n": int(np.sum(valid)),
-            "n_present": int(n1),
-            "n_absent": int(n0),
-            "missing_rate": missing_rate,
+        null_model = _estimate_reml_delta(K, yy, fixed, log_delta_bounds=log_delta_bounds)
+        delta = null_model["delta"]
+        null_summaries[chrom] = {
             "delta": float(delta),
             "sigma_g2": float(null_model["sigma_g2"]),
             "sigma_e2": float(null_model["sigma_e2"]),
-        })
+            "reml_objective": float(null_model["objective"]),
+        }
+        _emit(log, "[panGWAS] EMMAX-style null model fitted"
+                   + (f" (LOCO, chromosome {chrom})" if loco else "")
+                   + f": delta={delta:.6g}, sigma_g2={null_model['sigma_g2']:.6g}, "
+                   f"sigma_e2={null_model['sigma_e2']:.6g}")
 
+        tests: Dict[str, Optional[Dict[str, float]]] = {}
+
+        # One vectorised pass on the null-model rotation for complete markers
+        # (and, with mean imputation, for markers with missing values too).
+        fast = [it for it in items if missing == "mean_impute" or np.all(it[1])]
+        if fast:
+            G = X[[it[0] for it in fast]].to_numpy(dtype=float)
+            if np.isnan(G).any():
+                col_mean = np.nanmean(G, axis=0)
+                G = np.where(np.isnan(G), col_mean, G)
+            for it, res in zip(fast, _fast_gls_tests(null_model, yy, fixed, G)):
+                tests[it[0]] = res
+
+        # missing="exact": decompose the sub-kinship once per distinct
+        # missingness pattern.
+        eig_cache: Dict[bytes, Tuple[np.ndarray, np.ndarray]] = {}
+        slow = [] if missing == "mean_impute" else [it for it in items if not np.all(it[1])]
+        for name, valid, _, _, _ in slow:
+            if int(valid.sum()) <= fixed.shape[1] + 1:
+                continue
+            key = np.packbits(valid).tobytes()
+            if key not in eig_cache:
+                eig_cache[key] = np.linalg.eigh(K[np.ix_(valid, valid)])
+            tests[name] = _gls_marker_test(
+                yy[valid], fixed[valid], X[name].to_numpy(dtype=float)[valid],
+                None, delta, eig=eig_cache[key])
+
+        for name, valid, n1, n0, missing_rate in items:
+            test = tests.get(name)
+            if test is None or not np.isfinite(test["p_value"]):
+                continue
+            rows.append({
+                "marker": name,
+                "method": "emmax_reml_loco" if loco else "emmax_reml",
+                "p_value": test["p_value"],
+                "effect": test["effect"],
+                "effect_type": "beta",
+                "beta": test["effect"],
+                "se": test["se"],
+                "statistic": test["f_statistic"],
+                "df": test["df_den"],
+                "n": int(np.sum(valid)),
+                "n_present": int(n1),
+                "n_absent": int(n0),
+                "missing_rate": missing_rate,
+                "delta": float(delta),
+                "sigma_g2": float(null_model["sigma_g2"]),
+                "sigma_e2": float(null_model["sigma_e2"]),
+            })
+
+    # Keep the input marker order.
+    order = {str(m): i for i, m in enumerate(X.columns)}
+    rows.sort(key=lambda r: order[r["marker"]])
     results = _finalize_results(rows, alpha)
 
+    first = next(iter(null_summaries.values()))
     results.attrs["lmm_null_model"] = {
-        "delta": float(delta),
-        "sigma_g2": float(null_model["sigma_g2"]),
-        "sigma_e2": float(null_model["sigma_e2"]),
-        "reml_objective": float(null_model["objective"]),
+        **first,
         "kinship_source": "external" if kinship is not None else "standardized_pav",
+        "loco": bool(loco),
+        "per_chromosome": null_summaries if loco else None,
     }
 
     return results
@@ -1178,6 +1415,7 @@ def run_pangwas(
                 case_value=case_value,
                 max_iter=int(extra.get("logistic_max_iter", 100)),
                 tolerance=float(extra.get("logistic_tolerance", 1e-8)),
+                firth=str(extra.get("logistic_firth", "fallback")),
                 **common,
             )
 
@@ -1194,6 +1432,9 @@ def run_pangwas(
             kinship=kinship,
             log_delta_bounds=(float(bounds[0]), float(bounds[1])),
             log=log,
+            loco=extra.get("loco", None),
+            marker_chromosomes=extra.get("marker_chromosomes", None),
+            missing=str(extra.get("lmm_missing", "mean_impute")),
             **common,
         )
 

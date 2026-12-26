@@ -608,6 +608,71 @@ class GenomicPrediction:
         self._log(add_log, f"Final run time (minutes): {runtime}")
         return summary
 
+    def run_gp_gblup(
+        self,
+        bed_fixed,
+        pheno,
+        bed_file,
+        test_size,
+        genomic_predict_name,
+        chrom_mapping,
+        add_log,
+        model_nr,
+    ):
+        """rrBLUP/GBLUP with the ridge penalty set by REML (lambda = s2_e/s2_u).
+
+        Variance components are re-estimated inside every training fold, so
+        cross-validated accuracy is not inflated by information from test folds.
+        """
+        from plantvarfilter.gblup import GBLUPRegressor
+
+        start = time.time()
+        X, y, iids, _ = self._align_bed_and_phenotype(bed_fixed, pheno)
+
+        summary, metrics = self._evaluate_sklearn_model(
+            X, y, iids,
+            model_factory=lambda seed: GBLUPRegressor(),
+            test_size=float(test_size),
+            model_nr=int(model_nr),
+            scale=False,
+            add_log=add_log,
+        )
+
+        bed_data = Bed(str(bed_file), count_A1=False, chrom_map=chrom_mapping)
+        final_model = GBLUPRegressor()
+        final_predictions = self._fit_final_sklearn_model(
+            bed_fixed, bed_data, X, y, final_model, scale=False,
+        )
+        self._save_gp_outputs(summary, metrics, final_predictions, genomic_predict_name)
+
+        components = pd.DataFrame([{
+            "lambda_ridge": final_model.delta_,
+            "sigma2_g_vanraden": final_model.s2_g_,
+            "sigma2_e": final_model.s2_e_,
+            "h2_genomic": final_model.h2_,
+            "intercept": final_model.intercept_,
+            "n_markers": final_model.n_features_in_,
+            "n_samples": len(y),
+        }])
+        components.to_csv(
+            self._companion_path(genomic_predict_name, "_variance_components"), index=False)
+        pd.DataFrame({
+            "SNP": np.asarray(bed_fixed.sid)[self._final_marker_mask(X)],
+            "MarkerEffect": final_model.coef_,
+        }).to_csv(self._companion_path(genomic_predict_name, "_marker_effects"), index=False)
+
+        self._log(add_log, f"REML: lambda = s2_e/s2_u = {final_model.delta_:.4g}, "
+                           f"genomic h2 = {final_model.h2_:.3f}")
+        runtime = round((time.time() - start) / 60.0, 2)
+        self._log(add_log, f"Final run time (minutes): {runtime}")
+        return summary
+
+    def _final_marker_mask(self, X) -> np.ndarray:
+        """Markers kept by GenotypePreprocessor when fitted on all of X."""
+        prep = GenotypePreprocessor(max_missingness=self.max_marker_missingness, scale=False).fit(X)
+        keep = np.flatnonzero(prep.missingness_mask_)[prep.variance_mask_]
+        return keep
+
     def run_gp_xg(
         self,
         bed_fixed,

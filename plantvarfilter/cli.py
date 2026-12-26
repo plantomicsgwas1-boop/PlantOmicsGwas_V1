@@ -365,6 +365,15 @@ def cmd_vcf_prep(args: argparse.Namespace) -> int:
 
     log = make_logger(args)
     bt = BCFtools()
+
+    # Site-level QUAL threshold, combined with any custom expression.
+    site_exprs = []
+    if args.min_qual is not None:
+        site_exprs.append(f"QUAL>={args.min_qual}")
+    if args.filter_expr:
+        site_exprs.append(args.filter_expr)
+    site_include_expr = " && ".join(f"({e})" for e in site_exprs) or None
+
     final_vcf, stats = bt.preprocess(
         input_vcf=_abspath(args.vcf),
         out_prefix=_abspath(args.out),
@@ -375,7 +384,9 @@ def cmd_vcf_prep(args: argparse.Namespace) -> int:
         left_align=not args.no_left_align,
         do_sort=not args.no_sort,
         set_id_from_fields=not args.no_set_id,
-        filter_expr=args.filter_expr,
+        site_include_expr=site_include_expr,
+        min_genotype_dp=args.min_gt_dp,
+        min_genotype_gq=args.min_gt_gq,
         remove_filtered=args.remove_filtered,
         compress_output=True,
         index_output=not args.no_index,
@@ -398,8 +409,15 @@ def _parser_vcf_prep(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--no-sort",        action="store_true")
     p.add_argument("--no-set-id",      action="store_true")
     p.add_argument("--no-index",       action="store_true")
+    p.add_argument("--min-qual", type=float, default=None,
+                   help="Keep sites with QUAL >= this value (e.g. 30).")
+    p.add_argument("--min-gt-dp", type=int, default=None,
+                   help="Set genotypes with FORMAT/DP below this to missing (e.g. 5).")
+    p.add_argument("--min-gt-gq", type=int, default=None,
+                   help="Set genotypes with FORMAT/GQ below this to missing (e.g. 20).")
     p.add_argument("--filter-expr", default=None,
-                   help="bcftools view filter expression, e.g. 'QUAL>=30 && DP>=10'")
+                   help="Extra bcftools site expression to keep, e.g. 'INFO/DP>=10'. "
+                        "Combined with --min-qual using AND.")
     p.add_argument("--remove-filtered", action="store_true")
     p.add_argument("--keep-temps",      action="store_true")
     p.add_argument("--fill-tags",       action="store_true")
@@ -506,6 +524,37 @@ def _parser_vcf2bed(sp: argparse._SubParsersAction) -> None:
 GWAS_ALGORITHMS = ["FaST-LMM", "Linear regression", "RandomForest", "XGBoost",
                    "Ridge", "GLM-PLINK2", "SAIGE"]
 
+# Models without a kinship term: corrected with genotype PCs by default.
+_PC_DEFAULT_ALGORITHMS = ("Linear regression", "GLM-PLINK2", "SAIGE")
+
+
+def _prepare_pc_covariates(algo, n_pcs, bed_prefix, user_cov, out_dir, log):
+    """Add LD-pruned genotype PCs to the covariates when requested.
+
+    n_pcs=None means the default: 3 PCs for models without a kinship term,
+    none for FaST-LMM and the ML methods. Returns (covariate_path, pca_info).
+    """
+    if n_pcs is None:
+        n_pcs = 3 if algo in _PC_DEFAULT_ALGORITHMS else 0
+    if n_pcs <= 0:
+        return _abspath(user_cov), None
+
+    from plantvarfilter.population_structure import (
+        compute_pca_covariates, merge_covariates)
+
+    pc_file = os.path.join(out_dir, "pca_covariates.txt")
+    pca = compute_pca_covariates(
+        bed_prefix, pc_file, n_pcs=n_pcs,
+        chrom_mapping=_build_chrom_mapping(bed_prefix), log=log)
+    cov_path = merge_covariates(
+        pc_file, _abspath(user_cov), os.path.join(out_dir, "covariates_with_pcs.txt"))
+    return cov_path, {
+        "n_pcs": len(pca.variance_explained),
+        "variance_explained": [round(float(v), 4) for v in pca.variance_explained],
+        "markers_used": pca.n_markers_used,
+        "covariate_file": cov_path,
+    }
+
 
 def cmd_gwas(args: argparse.Namespace) -> int:
     log = make_logger(args)
@@ -519,6 +568,16 @@ def cmd_gwas(args: argparse.Namespace) -> int:
     algo = args.algo
     df_result = None
     df_plot   = None
+
+    args.cov, pca_info = _prepare_pc_covariates(
+        algo, args.pcs, bed_prefix, args.cov, out_dir, log)
+
+    # VanRaden GRM for FaST-LMM, unless a pre-computed matrix was given.
+    if algo == "FaST-LMM" and args.kinship_method == "vanraden" and not args.kinship:
+        from plantvarfilter.population_structure import vanraden_grm
+        args.kinship = os.path.join(out_dir, "kinship_vanraden.npy")
+        vanraden_grm(bed_prefix, args.kinship,
+                     chrom_mapping=_build_chrom_mapping(bed_prefix), log=log)
 
     # GLM-PLINK2 and SAIGE bypass pysnptools/fastlmm and operate on file paths.
     if algo in ("GLM-PLINK2", "SAIGE"):
@@ -623,6 +682,7 @@ def cmd_gwas(args: argparse.Namespace) -> int:
         "qq":          qq_png   if not args.no_plots else None,
         "rows":        int(len(df_result)) if df_result is not None else 0,
         "lambda_gc":   round(lambda_gc, 4) if lambda_gc is not None else None,
+        "pca":         pca_info,
     })
     return _exit_ok(f"GWAS ({algo}) complete.")
 
@@ -635,9 +695,21 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
                    help="Statistical model to use.")
     p.add_argument("--out", required=True, help="Output directory for results & plots.")
     p.add_argument("--cov", default=None, help="Covariates file (optional).")
+    p.add_argument("--pcs", type=int, default=None,
+                   help="Number of genotype principal components (LD-pruned) added "
+                        "as covariates. Default: 3 for Linear regression, GLM-PLINK2 "
+                        "and SAIGE; 0 for FaST-LMM (kinship) and ML methods. "
+                        "Use 0 to disable.")
 
     # FaST-LMM / linear options
-    p.add_argument("--kinship", default=None, help="Pre-computed kinship .npy.")
+    p.add_argument("--kinship", default=None,
+                   help="Pre-computed kinship .npy with a companion .iid.tsv "
+                        "(see the 'kinship' command). FaST-LMM only.")
+    p.add_argument("--kinship-method", choices=["fastlmm", "vanraden"], default="fastlmm",
+                   help="FaST-LMM kinship when --kinship is not given. 'fastlmm' "
+                        "(default): standardised-genotype kinship with "
+                        "leave-one-chromosome-out. 'vanraden': VanRaden (2008) "
+                        "method 1 GRM, one genome-wide matrix.")
     p.add_argument("--gb-goal", type=int, default=0,
                    help="FaST-LMM RAM target in GB (0 = auto).")
 
@@ -681,12 +753,15 @@ def cmd_batch_gwas(args: argparse.Namespace) -> int:
     bed_prefix = _bed_prefix(_abspath(args.bed))
     out_dir = _ensure_dir(args.out)
 
+    cov_path, _ = _prepare_pc_covariates(
+        args.algo, args.pcs, bed_prefix, args.cov, out_dir, log)
+
     summary = run_batch_gwas_for_all_traits(
         gwas=GWAS(),
         helper=HELPERS(),
         bed_path=f"{bed_prefix}.bed",
         pheno_path=_abspath(args.pheno),
-        cov_path=_abspath(args.cov),
+        cov_path=cov_path,
         algorithm=args.algo,
         out_dir=out_dir,
         log_fn=log,
@@ -713,6 +788,10 @@ def _parser_batch_gwas(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--algo",  required=True, choices=GWAS_ALGORITHMS)
     p.add_argument("--out",   required=True)
     p.add_argument("--cov",   default=None)
+    p.add_argument("--pcs", type=int, default=None,
+                   help="Genotype PCs added as covariates (computed once for all "
+                        "traits). Default: 3 for Linear regression, GLM-PLINK2 and "
+                        "SAIGE; 0 otherwise. Use 0 to disable.")
     p.add_argument("--jobs",  type=int, default=-1)
     p.add_argument("--gb-goal", type=int, default=0)
     p.add_argument("--test-size",  type=float, default=0.3)
@@ -730,6 +809,37 @@ def _parser_batch_gwas(sp: argparse._SubParsersAction) -> None:
                         "(all markers are always tested).")
     _add_common_args(p)
     p.set_defaults(func=cmd_batch_gwas)
+
+
+# ============================================================================
+# Subcommand: kinship
+# ============================================================================
+
+def cmd_kinship(args: argparse.Namespace) -> int:
+    from plantvarfilter.population_structure import vanraden_grm
+
+    log = make_logger(args)
+    bed_prefix = _bed_prefix(_abspath(args.bed))
+    out = _abspath(args.out)
+    if not out.endswith(".npy"):
+        out += ".npy"
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    grm = vanraden_grm(bed_prefix, out, min_maf=args.maf,
+                       chrom_mapping=_build_chrom_mapping(bed_prefix), log=log)
+    _dump_json({"kinship": out, "iid": out[:-4] + ".iid.tsv",
+                "n_samples": int(grm.shape[0]),
+                "mean_diagonal": round(float(grm.diagonal().mean()), 4)})
+    return _exit_ok("Kinship matrix written.")
+
+
+def _parser_kinship(sp: argparse._SubParsersAction) -> None:
+    p = sp.add_parser("kinship",
+                      help="VanRaden (2008) genomic relationship matrix for gwas --kinship.")
+    p.add_argument("--bed", required=True, help="PLINK prefix or .bed file.")
+    p.add_argument("--out", required=True, help="Output .npy (an .iid.tsv is written beside it).")
+    p.add_argument("--maf", type=float, default=0.01, help="Minimum MAF of markers used.")
+    _add_common_args(p)
+    p.set_defaults(func=cmd_kinship)
 
 
 # ============================================================================
@@ -819,7 +929,7 @@ def _parser_annotate(sp: argparse._SubParsersAction) -> None:
 # Subcommand: predict
 # ============================================================================
 
-PREDICT_MODELS = ["LMM", "RandomForest", "XGBoost", "Ridge"]
+PREDICT_MODELS = ["LMM", "GBLUP", "RandomForest", "XGBoost", "Ridge"]
 
 
 def cmd_predict(args: argparse.Namespace) -> int:
@@ -842,6 +952,12 @@ def cmd_predict(args: argparse.Namespace) -> int:
             genomic_predict_name=out_csv,
             model_nr=args.models, add_log=log,
             bed_file=bed_path, chrom_mapping=chrom_mapping,
+        )
+    elif args.model == "GBLUP":
+        df = gp.run_gp_gblup(
+            bed_fixed=bed_fixed, pheno=pheno, bed_file=bed_path,
+            test_size=args.test_size, genomic_predict_name=out_csv,
+            chrom_mapping=chrom_mapping, add_log=log, model_nr=args.models,
         )
     elif args.model == "RandomForest":
         df = gp.run_gp_rf(
@@ -878,10 +994,16 @@ def cmd_predict(args: argparse.Namespace) -> int:
         except Exception as e:
             log(f"Plotting skipped: {e}", warn=True)
 
-    _dump_json({
+    result = {
         "predictions_csv": out_csv,
         "rows":           int(len(df)) if df is not None else 0,
-    })
+    }
+    if args.model == "GBLUP":
+        import pandas as pd
+        vc_path = gp._companion_path(out_csv, "_variance_components")
+        result["variance_components"] = pd.read_csv(vc_path).iloc[0].to_dict()
+        result["marker_effects_csv"] = gp._companion_path(out_csv, "_marker_effects")
+    _dump_json(result)
     return _exit_ok(f"Genomic prediction ({args.model}) complete.")
 
 
@@ -900,7 +1022,9 @@ def _parser_predict(sp: argparse._SubParsersAction) -> None:
                         "(fold count is derived from --test-size).")
     p.add_argument("--max-depth",  type=int,   default=3,
                    help="XGBoost maximum tree depth.")
-    p.add_argument("--alpha",      type=float, default=1.0)
+    p.add_argument("--alpha",      type=float, default=1.0,
+                   help="Fixed Ridge penalty. For a penalty estimated by REML "
+                        "(lambda = s2_e/s2_u) use --model GBLUP.")
     p.add_argument("--jobs",       type=int,   default=-1)
     p.add_argument("--no-plots",   action="store_true")
     _add_common_args(p)
@@ -1162,6 +1286,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _parser_vcf2bed(sp)
     _parser_gwas(sp)
     _parser_batch_gwas(sp)
+    _parser_kinship(sp)
     _parser_gwas_plot(sp)
     _parser_annotate(sp)
     _parser_predict(sp)

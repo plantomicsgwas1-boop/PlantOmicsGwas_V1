@@ -6,7 +6,7 @@ import pytest
 from conftest import run_cli
 
 
-@pytest.mark.parametrize("model", ["LMM", "RandomForest", "XGBoost", "Ridge"])
+@pytest.mark.parametrize("model", ["LMM", "GBLUP", "RandomForest", "XGBoost", "Ridge"])
 def test_predict_every_model(dataset, tmp_path, model):
     out = tmp_path / "out"
     rc = run_cli("predict", "--bed", dataset["prefix"], "--pheno", dataset["pheno"],
