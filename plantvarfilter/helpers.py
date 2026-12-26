@@ -22,24 +22,35 @@ class HELPERS:
         self._tools = tools
 
     def replace_with_integers(self, input_file):
-        mapping = {}
-        current_integer = 1.0
+        """Map non-numeric chromosome labels in a .bim file to numeric codes.
+
+        Numeric labels keep their own value. Non-numeric labels (e.g. "1A",
+        "scaffold_12") get codes above the largest numeric label in the file,
+        in order of first appearance, so no two chromosomes share a code.
+        """
+        labels = []
+        seen = set()
+        max_numeric = 0
 
         with open(input_file, "r", errors="ignore") as infile:
             for line in infile:
-                parts = line.strip().split("\t")
-                col1_value = parts[0]
-
+                parts = line.split()
+                if not parts:
+                    continue
+                label = parts[0]
+                if label in seen:
+                    continue
+                seen.add(label)
                 try:
-                    col1_value = int(col1_value)
+                    max_numeric = max(max_numeric, int(label))
                 except ValueError:
-                    if col1_value in mapping:
-                        parts[0] = str(mapping[col1_value])
-                    else:
-                        mapping[col1_value] = current_integer
-                        parts[0] = str(current_integer)
-                        current_integer += 1
+                    labels.append(label)
 
+        mapping = {}
+        current_integer = float(max_numeric + 1)
+        for label in labels:
+            mapping[label] = current_integer
+            current_integer += 1
         return mapping
 
     def get_timestamp(self):
