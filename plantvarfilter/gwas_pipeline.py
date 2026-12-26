@@ -956,7 +956,7 @@ class GWAS:
             df_work.to_csv(region_only_csv, index=False)
 
         is_statistical = "PValue" in df_work.columns and algorithm in (
-            "FaST-LMM", "Linear regression", "PLINK2 GLM", "GLM-PLINK2", "SAIGE")
+            "FaST-LMM", "Linear regression", "PLINK2 GLM", "GLM-PLINK2", "SAIGE", "FarmCPU")
 
         # Genome-wide inflation and the QQ plot always use every tested marker,
         # independent of --region or the plot row limit.
