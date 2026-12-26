@@ -517,40 +517,39 @@ def cmd_gwas(args: argparse.Namespace) -> int:
     qq_png     = os.path.join(out_dir, "qq_plot.png")
 
     algo = args.algo
-
-    # GLM-PLINK2 and SAIGE bypass pysnptools/fastlmm and operate on file paths.
-    if algo == "GLM-PLINK2":
-        from plantvarfilter.gwas_pipeline import GWAS
-        gwas = GWAS()
-        result = gwas.run_gwas_glm_plink2(
-            bed_file=bed_path,
-            pheno_file=_abspath(args.pheno),
-            cov_file=_abspath(args.cov),
-            out_csv=out_csv,
-            add_log=log,
-        )
-        _dump_json({"results_csv": out_csv, "details": str(result)})
-        return _exit_ok("GLM-PLINK2 GWAS complete.")
-
-    if algo == "SAIGE":
-        from plantvarfilter.gwas_pipeline import GWAS
-        gwas = GWAS()
-        result = gwas.run_gwas_saige(
-            bed_file=bed_path,
-            pheno_file=_abspath(args.pheno),
-            cov_file=_abspath(args.cov),
-            out_csv=out_csv,
-            add_log=log,
-        )
-        _dump_json({"results_csv": out_csv, "details": str(result)})
-        return _exit_ok("SAIGE GWAS complete.")
-
-    # All other algorithms share the pysnptools-based loading path.
-    gwas, bed, bed_fixed, pheno, chrom_mapping = _load_bed_pheno(
-        bed_prefix, _abspath(args.pheno))
-
     df_result = None
     df_plot   = None
+
+    # GLM-PLINK2 and SAIGE bypass pysnptools/fastlmm and operate on file paths.
+    if algo in ("GLM-PLINK2", "SAIGE"):
+        from plantvarfilter.gwas_pipeline import GWAS
+        gwas = GWAS()
+        chrom_mapping = _build_chrom_mapping(bed_prefix)
+
+        if algo == "GLM-PLINK2":
+            df_result, df_plot = gwas.run_gwas_glm_plink2(
+                bed_file=bed_path,
+                pheno_file=_abspath(args.pheno),
+                cov_file=_abspath(args.cov),
+                out_csv=out_csv,
+                chrom_mapping=chrom_mapping,
+                add_log=log,
+            )
+        else:
+            df_result, df_plot = gwas.run_gwas_saige(
+                bed_file=bed_path,
+                pheno_file=_abspath(args.pheno),
+                out_csv=out_csv,
+                chrom_mapping=chrom_mapping,
+                add_log=log,
+                cov_file=_abspath(args.cov),
+                threads=args.jobs if args.jobs > 0 else 4,
+            )
+
+    else:
+        # All other algorithms share the pysnptools-based loading path.
+        gwas, bed, bed_fixed, pheno, chrom_mapping = _load_bed_pheno(
+            bed_prefix, _abspath(args.pheno))
 
     if algo in ("FaST-LMM", "Linear regression"):
         df_result, df_plot = gwas.run_gwas_lmm(
@@ -594,15 +593,17 @@ def cmd_gwas(args: argparse.Namespace) -> int:
             method=args.aggregation,
         )
 
-    else:
+    elif algo not in ("GLM-PLINK2", "SAIGE"):
         raise ValueError(f"Unknown algorithm: {algo}")
 
-    # Plot Manhattan + QQ
+    # Plot Manhattan + QQ.
+    # plot_gwas() recognises PLINK2 results under the label "PLINK2 GLM".
+    plot_algo = "PLINK2 GLM" if algo == "GLM-PLINK2" else algo
     if not args.no_plots and df_plot is not None:
         gwas.plot_gwas(
             df=df_plot,
-            limit=args.plot_limit,
-            algorithm=algo,
+            limit=int(args.plot_top_n),
+            algorithm=plot_algo,
             manhatten_plot_name=manh_png,
             qq_plot_name=qq_png,
             chrom_mapping=chrom_mapping,
@@ -611,11 +612,17 @@ def cmd_gwas(args: argparse.Namespace) -> int:
             title_suffix=args.title_suffix,
         )
 
+    lambda_gc = None
+    if df_result is not None and "PValue" in df_result.columns:
+        from plantvarfilter.gwas_pipeline import genomic_inflation_lambda
+        lambda_gc = genomic_inflation_lambda(df_result["PValue"])
+
     _dump_json({
         "results_csv": out_csv,
         "manhattan":   manh_png if not args.no_plots else None,
         "qq":          qq_png   if not args.no_plots else None,
         "rows":        int(len(df_result)) if df_result is not None else 0,
+        "lambda_gc":   round(lambda_gc, 4) if lambda_gc is not None else None,
     })
     return _exit_ok(f"GWAS ({algo}) complete.")
 
@@ -638,7 +645,8 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--test-size",   type=float, default=0.3)
     p.add_argument("--estimators",  type=int,   default=200)
     p.add_argument("--models",      type=int,   default=1, dest="models",
-                   help="Number of model iterations (cross-validation folds).")
+                   help="Number of repeated cross-validation runs "
+                        "(fold count is derived from --test-size).")
     p.add_argument("--max-depth",   type=int,   default=3)
     p.add_argument("--alpha",       type=float, default=1.0, help="Ridge alpha.")
     p.add_argument("--jobs",        type=int,   default=-1, help="Parallel jobs (-1 = all).")
@@ -648,8 +656,11 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
 
     # Plotting options
     p.add_argument("--no-plots",   action="store_true")
-    p.add_argument("--plot-limit", type=float, default=5e-8,
-                   help="Genome-wide significance threshold line.")
+    p.add_argument("--plot-top-n", "--plot-limit", dest="plot_top_n",
+                   type=float, default=0,
+                   help="Plot only the first N result rows (0 = all markers). "
+                        "Significance lines are always Bonferroni-based "
+                        "(0.05/M and 1/M). --plot-limit is a deprecated alias.")
     p.add_argument("--region", default=None,
                    help="Plot region only, e.g. '1:1000000-2000000' or 'chr5'.")
     p.add_argument("--title-suffix", default=None)
@@ -681,12 +692,14 @@ def cmd_batch_gwas(args: argparse.Namespace) -> int:
         log_fn=log,
         nr_jobs=args.jobs,
         gb_goal=args.gb_goal,
-        train_size=args.test_size,
+        train_size=1.0 - args.test_size,
         estimators=args.estimators,
         model_nr=args.models,
         max_depth=args.max_depth,
         aggregation_method=args.aggregation,
         snp_limit=args.snp_limit,
+        alpha=args.alpha,
+        kinship_path=_abspath(args.kinship),
     )
     _dump_json(summary)
     return _exit_ok("Batch GWAS complete.")
@@ -704,12 +717,17 @@ def _parser_batch_gwas(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--gb-goal", type=int, default=0)
     p.add_argument("--test-size",  type=float, default=0.3)
     p.add_argument("--estimators", type=int,   default=200)
-    p.add_argument("--models",     type=int,   default=1)
+    p.add_argument("--models",     type=int,   default=1,
+                   help="Number of repeated cross-validation runs (ML methods).")
     p.add_argument("--max-depth",  type=int,   default=3)
+    p.add_argument("--alpha",      type=float, default=1.0, help="Ridge alpha.")
+    p.add_argument("--kinship",    default=None,
+                   help="Pre-computed kinship matrix (FaST-LMM only).")
     p.add_argument("--aggregation", default="sum",
                    choices=["sum", "mean", "median", "max", "min"])
     p.add_argument("--snp-limit", type=int, default=None,
-                   help="Optional cap on number of SNPs (debug/speed).")
+                   help="Plot only the first N result rows per trait "
+                        "(all markers are always tested).")
     _add_common_args(p)
     p.set_defaults(func=cmd_batch_gwas)
 
@@ -731,8 +749,8 @@ def cmd_gwas_plot(args: argparse.Namespace) -> int:
     gwas = GWAS()
     gwas.plot_gwas(
         df=df,
-        limit=args.limit,
-        algorithm=args.algo,
+        limit=int(args.top_n),
+        algorithm="PLINK2 GLM" if args.algo == "GLM-PLINK2" else args.algo,
         manhatten_plot_name=manh_png,
         qq_plot_name=qq_png,
         chrom_mapping={},
@@ -750,8 +768,9 @@ def _parser_gwas_plot(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--out",      required=True, help="Output directory.")
     p.add_argument("--algo",     default="FaST-LMM",
                    help="Algorithm label (used for axis/title).")
-    p.add_argument("--limit", type=float, default=5e-8,
-                   help="Genome-wide significance threshold.")
+    p.add_argument("--top-n", "--limit", dest="top_n", type=float, default=0,
+                   help="Plot only the first N rows of the CSV (0 = all markers). "
+                        "--limit is a deprecated alias.")
     p.add_argument("--region", default=None)
     p.add_argument("--title-suffix", default=None)
     _add_common_args(p)
@@ -836,7 +855,8 @@ def cmd_predict(args: argparse.Namespace) -> int:
             bed_fixed=bed_fixed, pheno=pheno, bed_file=bed_path,
             test_size=args.test_size, estimators=args.estimators,
             genomic_predict_name=out_csv, chrom_mapping=chrom_mapping,
-            add_log=log, model_nr=args.models, nr_jobs=args.jobs,
+            add_log=log, model_nr=args.models,
+            max_dep_set=args.max_depth, nr_jobs=args.jobs,
         )
     elif args.model == "Ridge":
         df = gp.run_gp_ridge(
@@ -876,7 +896,10 @@ def _parser_predict(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--test-size",  type=float, default=0.3)
     p.add_argument("--estimators", type=int,   default=200)
     p.add_argument("--models",     type=int,   default=5,
-                   help="Cross-validation folds / iterations.")
+                   help="Number of repeated cross-validation runs "
+                        "(fold count is derived from --test-size).")
+    p.add_argument("--max-depth",  type=int,   default=3,
+                   help="XGBoost maximum tree depth.")
     p.add_argument("--alpha",      type=float, default=1.0)
     p.add_argument("--jobs",       type=int,   default=-1)
     p.add_argument("--no-plots",   action="store_true")

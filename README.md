@@ -2,7 +2,7 @@
 
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)]()
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)]()
+[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/status-Early%20Demonstration%20Release-orange)]()
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)]()
 
@@ -700,4 +700,4 @@ If you use PlantOmicsGwas in your research, please cite the accompanying manuscr
 
 ## License
 
-MIT License. See `LICENSE` for details.
+GNU General Public License v3.0 or later (GPL-3.0-or-later), copyright Ye-Lab (PKU-IAAS). See `LICENSE` for details.

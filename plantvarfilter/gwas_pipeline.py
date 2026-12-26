@@ -91,6 +91,21 @@ def _validate_fraction(name: str, value: float, allow_one: bool = False) -> floa
     return value
 
 
+def genomic_inflation_lambda(pvalues) -> Optional[float]:
+    """Genomic inflation factor (lambda_GC) from single-marker p-values.
+
+    lambda = median(chi2_1df quantile of P) / median(chi2_1df) = median / 0.4549.
+    Returns None when no valid p-values are available.
+    """
+    from scipy.stats import chi2
+
+    p = pd.to_numeric(pd.Series(pvalues), errors="coerce").to_numpy(dtype=float)
+    p = p[np.isfinite(p) & (p > 0) & (p <= 1)]
+    if p.size == 0:
+        return None
+    return float(np.median(chi2.isf(p, df=1)) / chi2.ppf(0.5, df=1))
+
+
 def _companion_path(path: str, suffix: str, extension: Optional[str] = None) -> str:
     p = Path(path)
     ext = extension if extension is not None else (p.suffix or ".csv")
@@ -673,8 +688,12 @@ class GWAS:
         plink2 = self._plink2_path(plink2_bin)
         out_prefix = os.path.splitext(out_csv)[0] + ".plink2"
         self._ensure_parent(out_prefix)
+        glm_modifiers = ["hide-covar", "omit-ref", "no-x-sex"]
+        if not cov_file:
+            # PLINK 2 refuses --glm without covariates unless this is explicit.
+            glm_modifiers.append("allow-no-covars")
         cmd = [plink2, "--bfile", prefix, "--pheno", pheno_file, "--allow-extra-chr",
-               "--glm", "hide-covar", "omit-ref", "no-x-sex", "--out", out_prefix]
+               "--glm", *glm_modifiers, "--out", out_prefix]
         if cov_file:
             cmd += ["--covar", cov_file]
         _run_command(cmd, add_log, "PLINK2 --glm")
@@ -930,7 +949,12 @@ class GWAS:
             self._ensure_parent(region_only_csv)
             df_work.to_csv(region_only_csv, index=False)
 
-        is_statistical = "PValue" in df_work.columns and algorithm in ("FaST-LMM", "Linear regression", "PLINK2 GLM", "SAIGE")
+        is_statistical = "PValue" in df_work.columns and algorithm in (
+            "FaST-LMM", "Linear regression", "PLINK2 GLM", "GLM-PLINK2", "SAIGE")
+
+        # Genome-wide inflation and the QQ plot always use every tested marker,
+        # independent of --region or the plot row limit.
+        lambda_gc = genomic_inflation_lambda(df_all["PValue"]) if is_statistical else None
         plot_df = df_work.copy()
         plot_df["ChrPos"] = pd.to_numeric(plot_df["ChrPos"], errors="coerce")
         plot_df = plot_df.dropna(subset=["ChrPos"])
@@ -973,10 +997,16 @@ class GWAS:
         plt.close(fig)
 
         qq_out = None
-        if is_statistical and not plot_df.empty:
+        qq_p = pd.to_numeric(df_all["PValue"], errors="coerce") if is_statistical else pd.Series(dtype=float)
+        qq_p = qq_p[(qq_p >= 0) & (qq_p <= 1)].to_numpy(dtype=float)
+        if is_statistical and qq_p.size:
+            positive = qq_p[qq_p > 0]
+            floor = max(np.nextafter(0.0, 1.0), float(positive.min()) * 0.1 if len(positive) else 1e-300)
+            qq_p = np.clip(qq_p, floor, 1.0)
             fig, ax = plt.subplots(figsize=(6, 6))
+            # geneview appends lambda_GC to the title itself.
             qq_title = f"QQ Plot ({algorithm})" + (f" — {title_suffix}" if title_suffix else "")
-            gv.qqplot(data=plot_df["PValuePlot"], marker="o", title=qq_title,
+            gv.qqplot(data=qq_p, marker="o", title=qq_title,
                       xlabel=r"Expected $-log_{10}(P)$", ylabel=r"Observed $-log_{10}(P)$", ax=ax)
             fig.tight_layout()
             qq_out = qq_plot_name
@@ -991,7 +1021,8 @@ class GWAS:
         return {"manhattan_png": manh_out, "qq_png": qq_out,
                 "region_csv": region_only_csv if region else None,
                 "filtered_count": int(len(df_work)), "region_desc": region_desc,
-                "total_tested_markers": total_tested}
+                "total_tested_markers": total_tested,
+                "lambda_gc": lambda_gc}
 
     # ---------------------------
     # Annotation
