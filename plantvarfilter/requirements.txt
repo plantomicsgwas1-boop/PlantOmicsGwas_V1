@@ -1,7 +1,0 @@
-dearpygui
-dearpygui-ext
-pandas
-fastlmm
-geneview
-matplotlib
-numpy
