@@ -521,11 +521,11 @@ def _parser_vcf2bed(sp: argparse._SubParsersAction) -> None:
 # Subcommand: gwas
 # ============================================================================
 
-GWAS_ALGORITHMS = ["FaST-LMM", "Linear regression", "RandomForest", "XGBoost",
-                   "Ridge", "GLM-PLINK2", "SAIGE"]
+GWAS_ALGORITHMS = ["FaST-LMM", "Linear regression", "FarmCPU", "RandomForest",
+                   "XGBoost", "Ridge", "GLM-PLINK2", "SAIGE"]
 
 # Models without a kinship term: corrected with genotype PCs by default.
-_PC_DEFAULT_ALGORITHMS = ("Linear regression", "GLM-PLINK2", "SAIGE")
+_PC_DEFAULT_ALGORITHMS = ("Linear regression", "GLM-PLINK2", "SAIGE", "FarmCPU")
 
 
 def _prepare_pc_covariates(algo, n_pcs, bed_prefix, user_cov, out_dir, log):
@@ -568,6 +568,7 @@ def cmd_gwas(args: argparse.Namespace) -> int:
     algo = args.algo
     df_result = None
     df_plot   = None
+    farmcpu_info = None
 
     args.cov, pca_info = _prepare_pc_covariates(
         algo, args.pcs, bed_prefix, args.cov, out_dir, log)
@@ -624,6 +625,15 @@ def cmd_gwas(args: argparse.Namespace) -> int:
             kinship_path=_abspath(args.kinship),
         )
 
+    elif algo == "FarmCPU":
+        from plantvarfilter.farmcpu import run_farmcpu_bed
+        df_result, df_plot = run_farmcpu_bed(
+            bed_fixed, pheno, cov_file=_abspath(args.cov), out_csv=out_csv,
+            chrom_mapping=chrom_mapping, log=log,
+            max_iterations=args.farmcpu_max_iter,
+        )
+        farmcpu_info = df_result.attrs.get("farmcpu")
+
     elif algo == "XGBoost":
         df_result, df_plot = gwas.run_gwas_xg(
             bed_fixed=bed_fixed, pheno=pheno, bed_file=bed_path,
@@ -676,6 +686,17 @@ def cmd_gwas(args: argparse.Namespace) -> int:
         from plantvarfilter.gwas_pipeline import genomic_inflation_lambda
         lambda_gc = genomic_inflation_lambda(df_result["PValue"])
 
+    peaks_info = None
+    if (args.peaks or args.gtf) and df_result is not None:
+        if "PValue" not in df_result.columns:
+            log(f"[PEAKS] Skipped: {algo} reports marker scores, not p-values.")
+        else:
+            from plantvarfilter.peaks import find_peaks
+            peaks_info = find_peaks(
+                df_result, os.path.join(out_dir, "gwas"), bed_prefix=bed_prefix,
+                gtf=_abspath(args.gtf), p1=args.clump_p1, p2=args.clump_p2,
+                r2=args.clump_r2, window_kb=args.clump_kb, flank_kb=args.flank_kb, log=log)
+
     _dump_json({
         "results_csv": out_csv,
         "manhattan":   manh_png if not args.no_plots else None,
@@ -683,8 +704,24 @@ def cmd_gwas(args: argparse.Namespace) -> int:
         "rows":        int(len(df_result)) if df_result is not None else 0,
         "lambda_gc":   round(lambda_gc, 4) if lambda_gc is not None else None,
         "pca":         pca_info,
+        "farmcpu":     farmcpu_info,
+        "peaks":       peaks_info,
     })
     return _exit_ok(f"GWAS ({algo}) complete.")
+
+
+def _add_peak_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("loci and candidate genes")
+    g.add_argument("--clump-p1", type=float, default=None,
+                   help="Lead-marker threshold (default: Bonferroni 0.05 / markers tested).")
+    g.add_argument("--clump-p2", type=float, default=0.01,
+                   help="Threshold for markers joining a locus (default 0.01).")
+    g.add_argument("--clump-r2", type=float, default=0.2,
+                   help="Minimum r2 with the lead marker (default 0.2).")
+    g.add_argument("--clump-kb", type=float, default=250.0,
+                   help="Maximum distance from the lead marker in kb (default 250).")
+    g.add_argument("--flank-kb", type=float, default=10.0,
+                   help="Flank added to each locus when listing genes (default 10 kb).")
 
 
 def _parser_gwas(sp: argparse._SubParsersAction) -> None:
@@ -705,6 +742,14 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--kinship", default=None,
                    help="Pre-computed kinship .npy with a companion .iid.tsv "
                         "(see the 'kinship' command). FaST-LMM only.")
+    p.add_argument("--farmcpu-max-iter", type=int, default=10,
+                   help="FarmCPU: maximum number of FEM/REM iterations (default 10).")
+    p.add_argument("--peaks", action="store_true",
+                   help="Clump significant markers into loci (gwas_loci.csv).")
+    p.add_argument("--gtf", default=None,
+                   help="GTF/GFF3 (gz ok): clump into loci and list candidate genes "
+                        "(gwas_loci.csv, gwas_locus_genes.csv). Implies --peaks.")
+    _add_peak_args(p)
     p.add_argument("--kinship-method", choices=["fastlmm", "vanraden"], default="fastlmm",
                    help="FaST-LMM kinship when --kinship is not given. 'fastlmm' "
                         "(default): standardised-genotype kinship with "
@@ -885,6 +930,47 @@ def _parser_gwas_plot(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--title-suffix", default=None)
     _add_common_args(p)
     p.set_defaults(func=cmd_gwas_plot)
+
+
+# ============================================================================
+# Subcommand: peaks
+# ============================================================================
+
+def cmd_peaks(args: argparse.Namespace) -> int:
+    import pandas as pd
+    from plantvarfilter.peaks import find_peaks
+
+    log = make_logger(args)
+    df = pd.read_csv(_abspath(args.gwas_csv))
+    rename = {args.snp_col: "SNP", args.chr_col: "Chr", args.pos_col: "ChrPos", args.p_col: "PValue"}
+    missing = [c for c in rename if c not in df.columns]
+    if missing:
+        raise ValueError(f"Columns not found in {args.gwas_csv}: {', '.join(missing)}")
+    df = df.rename(columns=rename)
+    out_prefix = _abspath(args.out) or os.path.splitext(_abspath(args.gwas_csv))[0]
+    os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
+    bed = _bed_prefix(_abspath(args.bed)) if args.bed else None
+    info = find_peaks(df, out_prefix, bed_prefix=bed, gtf=_abspath(args.gtf),
+                      p1=args.clump_p1, p2=args.clump_p2, r2=args.clump_r2,
+                      window_kb=args.clump_kb, flank_kb=args.flank_kb, log=log)
+    _dump_json(info)
+    return _exit_ok(f"{info['n_loci']} loci written.")
+
+
+def _parser_peaks(sp: argparse._SubParsersAction) -> None:
+    p = sp.add_parser("peaks", help="Clump GWAS hits into loci and list candidate genes.")
+    p.add_argument("--gwas-csv", required=True, help="Association results (CSV).")
+    p.add_argument("--bed", default=None,
+                   help="PLINK prefix for LD (r2); without it loci are formed by distance only.")
+    p.add_argument("--gtf", default=None, help="GTF/GFF3 (gz ok) for candidate genes.")
+    p.add_argument("--out", default=None, help="Output prefix (default: next to --gwas-csv).")
+    p.add_argument("--snp-col", default="SNP")
+    p.add_argument("--chr-col", default="Chr")
+    p.add_argument("--pos-col", default="ChrPos")
+    p.add_argument("--p-col", default="PValue")
+    _add_peak_args(p)
+    _add_common_args(p)
+    p.set_defaults(func=cmd_peaks)
 
 
 # ============================================================================
@@ -1289,6 +1375,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _parser_kinship(sp)
     _parser_gwas_plot(sp)
     _parser_annotate(sp)
+    _parser_peaks(sp)
     _parser_predict(sp)
     _parser_ld_decay(sp)
     _parser_ld_heatmap(sp)

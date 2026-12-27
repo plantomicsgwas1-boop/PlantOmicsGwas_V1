@@ -22,10 +22,12 @@ _ALGORITHM_ALIASES = {
     "PLINK2 GLM": "GLM-PLINK2",
     "SAIGE": "SAIGE",
     "SAIGE (mixed model)": "SAIGE",
+    "FarmCPU": "FarmCPU",
+    "FarmCPU (multi-locus)": "FarmCPU",
 }
 
 # Methods that report per-marker p-values (all others report MarkerScore).
-_PVALUE_METHODS = ("FaST-LMM", "Linear regression", "GLM-PLINK2", "SAIGE")
+_PVALUE_METHODS = ("FaST-LMM", "Linear regression", "GLM-PLINK2", "SAIGE", "FarmCPU")
 
 
 def _read_pheno_multi(pheno_path):
@@ -122,6 +124,12 @@ def run_batch_gwas_for_all_traits(
                         bed_fixed, pheno_i, chrom_mapping, log_fn,
                         res_csv, method, bed_path, cov, gb_goal,
                         kinship_path=kinship_path,
+                    )
+                elif method == "FarmCPU":
+                    from plantvarfilter.farmcpu import run_farmcpu_bed
+                    gwas_df, df_plot = run_farmcpu_bed(
+                        bed_fixed, pheno_i, cov_file=cov_path, out_csv=res_csv,
+                        chrom_mapping=chrom_mapping, log=log_fn,
                     )
                 elif method == "RandomForest":
                     gwas_df, df_plot = gwas.run_gwas_rf(
