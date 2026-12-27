@@ -8,6 +8,9 @@ Supported:
 - SLURM
 - PBS/Torque
 - LSF
+
+Jobs activate a conda environment (hpc.conda_env) or run inside an
+Apptainer/Singularity image (hpc.container).
 """
 
 from __future__ import annotations
@@ -29,9 +32,50 @@ def _abs(path: str) -> str:
 
 
 def _conda_activate(hpc: Dict) -> str:
+    if hpc.get("container"):
+        return ""  # the container image already provides the environment
     if hpc.get("conda_env"):
         return f"conda activate {hpc['conda_env']}"
     return ""
+
+
+CONTAINER_RUNTIMES = ("apptainer", "singularity")
+
+
+def _run_command(hpc: Dict, cfg: str, workdir: str) -> str:
+    """The pipeline command, inside the container image when one is set.
+
+    hpc:
+      container: /path/to/plantomicsgwas.sif      # Apptainer/Singularity image
+      container_runtime: apptainer                # or singularity
+      container_bind: [/scratch, /data/genomes]   # extra paths to mount
+
+    The job's working directory (the config file's folder) is always bound.
+    """
+    command = f'plantomicsgwas-compute run --config "{cfg}"'
+    image = hpc.get("container")
+    if not image:
+        return command
+
+    runtime = str(hpc.get("container_runtime", "apptainer")).strip().lower()
+    if runtime not in CONTAINER_RUNTIMES:
+        raise ValueError(
+            f"hpc.container_runtime must be one of {', '.join(CONTAINER_RUNTIMES)}."
+        )
+
+    binds = hpc.get("container_bind") or []
+    if isinstance(binds, str):
+        binds = [binds]
+    paths = []
+    for path in [workdir, *binds]:
+        path = str(path)
+        if path and path not in paths:
+            paths.append(path)
+
+    return (
+        f'{runtime} exec --bind "{",".join(paths)}" "{_abs(str(image))}" '
+        + command
+    )
 
 
 def _array_env_block(config: Dict) -> str:
@@ -96,7 +140,7 @@ source ~/.bashrc
 
 {_array_env_block(config)}
 
-plantomicsgwas-compute run --config "{cfg}"
+{_run_command(hpc, cfg, workdir)}
 
 echo "Finished."
 """
@@ -140,7 +184,7 @@ source ~/.bashrc
 
 {_array_env_block(config)}
 
-plantomicsgwas-compute run --config "{cfg}"
+{_run_command(hpc, cfg, workdir)}
 
 echo "Finished."
 """
@@ -183,7 +227,7 @@ source ~/.bashrc
 
 {_array_env_block(config)}
 
-plantomicsgwas-compute run --config "{cfg}"
+{_run_command(hpc, cfg, workdir)}
 
 echo "Finished."
 """

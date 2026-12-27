@@ -9,7 +9,8 @@ pyyaml>=6.0
 pysnptools>=0.5
 fastlmm>=0.6.13
 geneview>=0.1
-xgboost>=2.0
+xgboost-cpu>=2.1.1; platform_system != 'Darwin'
+xgboost>=2.1; platform_system == 'Darwin'
 dearpygui>=1.11
 dearpygui-ext>=0.9
 cyvcf2>=0.30

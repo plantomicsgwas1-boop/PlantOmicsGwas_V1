@@ -2,7 +2,8 @@
 PlantOmicsGWAS Linux compatibility helpers.
 
 External-tool resolution is implemented centrally in
-``plantvarfilter.core.tools``.
+``plantvarfilter.core.tools``. Since release 1.3 no executables are bundled
+here; tools come from conda (environment.yml) or the system PATH.
 
 This module remains only as a backward-compatible import layer for older
 code that imports ``plantvarfilter.linux.resolve_tool``.

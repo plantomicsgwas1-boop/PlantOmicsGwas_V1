@@ -1,0 +1,65 @@
+# PlantOmicsGWAS Apptainer/Singularity image for HPC clusters
+#
+# Build (needs network; on many clusters run it on a login node with
+# --fakeroot, or build on a workstation and copy the .sif file):
+#
+#   apptainer build plantomicsgwas.sif apptainer.def
+#
+# Without the source code, convert the published image instead:
+#   apptainer build plantomicsgwas.sif docker://ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.0
+#
+# Run:
+#   apptainer exec plantomicsgwas.sif plantomicsgwas --help
+#   apptainer exec --bind /scratch plantomicsgwas.sif plantomicsgwas-compute run --config cfg.yaml
+#
+# In a PlantOmicsGWAS HPC configuration, set
+#   hpc:
+#     container: /path/to/plantomicsgwas.sif
+
+Bootstrap: docker
+From: mambaorg/micromamba:2.0.5
+
+%labels
+    Title PlantOmicsGWAS
+    Version 1.3.0
+    Source https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1
+    License GPL-3.0-or-later
+
+%files
+    environment-dev.yml /opt/plantomicsgwas/environment-dev.yml
+    pyproject.toml /opt/plantomicsgwas/pyproject.toml
+    README.md /opt/plantomicsgwas/README.md
+    LICENSE /opt/plantomicsgwas/LICENSE
+    MANIFEST.in /opt/plantomicsgwas/MANIFEST.in
+    plantvarfilter /opt/plantomicsgwas/plantvarfilter
+    tests /opt/plantomicsgwas/tests
+
+%post
+    set -eu
+    cd /opt/plantomicsgwas
+    # README screenshots and example results are not needed in the image.
+    find plantvarfilter/assets -maxdepth 1 -type f \
+        ! -name logo.png ! -name logo_lab.png -delete
+    micromamba install -y -r /opt/conda -n base -f environment-dev.yml
+    micromamba clean --all --yes
+    export PATH=/opt/conda/bin:$PATH
+    python - <<'EOF'
+from plantvarfilter.core.tools import TOOL_SPECS, resolve_tool_info
+for name in TOOL_SPECS:
+    info = resolve_tool_info(name)
+    assert info is not None, f"{name} missing"
+    print(f"{name:14s} {info.version}")
+EOF
+
+%environment
+    export PATH=/opt/conda/bin:$PATH
+    export MPLBACKEND=Agg
+    export PYTHONDONTWRITEBYTECODE=1
+
+%runscript
+    exec plantomicsgwas "$@"
+
+%test
+    export PATH=/opt/conda/bin:$PATH
+    plantomicsgwas --help > /dev/null
+    plink --version | grep -q "PLINK v1.9"

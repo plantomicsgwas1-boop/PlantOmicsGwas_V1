@@ -12,11 +12,15 @@ via PyPI -- no external download, no GitHub link required.
 
 Usage:
     pip install plantomicsgwas
-    plantomicsgwas-setup-env [environment_name]
+    plantomicsgwas-setup-env [environment_name] [--no-shell]
+
+The new environment gets the same PlantOmicsGWAS version as the one that
+runs this command (override with PLANTOMICSGWAS_SPEC).
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,9 +37,19 @@ def main() -> None:
         )
         sys.exit(1)
 
+    # Install the same release into the new environment as the one running
+    # this command, unless the user chose another requirement.
+    env = os.environ.copy()
+    if "PLANTOMICSGWAS_SPEC" not in env:
+        try:
+            from importlib.metadata import version
+            env["PLANTOMICSGWAS_SPEC"] = f"plantomicsgwas[pangenome]=={version('PlantOmicsGwas')}"
+        except Exception:
+            pass
+
     cmd = ["bash", str(script_path), *sys.argv[1:]]
 
-    result = subprocess.run(cmd)
+    result = subprocess.run(cmd, env=env)
     sys.exit(result.returncode)
 
 
