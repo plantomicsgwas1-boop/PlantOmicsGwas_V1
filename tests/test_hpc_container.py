@@ -19,9 +19,40 @@ def _cfg(tmp_path, **hpc):
 def test_conda_environment(tmp_path, build):
     config, path = _cfg(tmp_path, conda_env="plantomicsgwas")
     script = build(config, path)
-    assert "conda activate plantomicsgwas" in script
+    assert 'PLANTOMICS_ENV="plantomicsgwas"' in script
+    assert 'eval "$(conda shell.bash hook)"' in script
+    assert 'conda activate "$PLANTOMICS_ENV"' in script
     assert f'plantomicsgwas-compute run --config "{path}"' in script
     assert "apptainer" not in script
+    # ~/.bashrc is not sourced unconditionally (it can abort 'set -e' jobs)
+    assert "\nsource ~/.bashrc" not in script
+
+
+def _run_activation(tmp_path, env_value, path_value):
+    """Execute the generated activation lines in a clean, non-interactive bash."""
+    import subprocess
+    from plantvarfilter.hpc.templates import _conda_activate
+    block = _conda_activate({"conda_env": env_value})
+    script = tmp_path / "activate.sh"
+    script.write_text("set -e\n" + block + 'echo "PATH=$PATH"\n')
+    return subprocess.run(["bash", "--noprofile", "--norc", str(script)],
+                          capture_output=True, text=True,
+                          env={"PATH": path_value, "HOME": str(tmp_path)})
+
+
+def test_environment_path_works_without_conda(tmp_path):
+    env = tmp_path / "envs" / "plantomicsgwas"
+    (env / "bin").mkdir(parents=True)
+    out = _run_activation(tmp_path, str(env), "/usr/bin:/bin")
+    assert out.returncode == 0, out.stderr
+    assert f"PATH={env}/bin:" in out.stdout
+
+
+def test_environment_name_without_conda_fails_clearly(tmp_path):
+    (tmp_path / ".bashrc").write_text("case $- in *i*) ;; *) return;; esac\nfalse\n")
+    out = _run_activation(tmp_path, "plantomicsgwas", "/usr/bin:/bin")
+    assert out.returncode == 1
+    assert "set hpc.conda_env to the environment path" in out.stderr
 
 
 @pytest.mark.parametrize("build", BUILDERS)

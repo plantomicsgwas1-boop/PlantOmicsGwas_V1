@@ -19,6 +19,7 @@ This module is scheduler-aware and supports:
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -262,10 +263,13 @@ class HPCManager:
         if not self.scheduler_info.status_command:
             return "No status command available for local scheduler."
 
+        is_slurm = self.scheduler_info.scheduler == SchedulerType.SLURM
         cmd = [self.scheduler_info.status_command]
 
         if job_id:
-            cmd.append(str(job_id))
+            # squeue takes the job ID through -j; qstat and bjobs take it
+            # as a positional argument.
+            cmd.extend(["-j", str(job_id)] if is_slurm else [str(job_id)])
 
         proc = subprocess.run(
             cmd,
@@ -273,8 +277,28 @@ class HPCManager:
             stderr=subprocess.STDOUT,
             text=True,
         )
+        output = proc.stdout or ""
 
-        return proc.stdout or ""
+        # squeue lists only pending and running jobs. Once a job has ended,
+        # report its final state and exit code from the accounting database.
+        if job_id and is_slurm and shutil.which("sacct"):
+            rows = [line for line in output.splitlines() if line.strip()]
+            if proc.returncode != 0 or len(rows) <= 1:
+                acct = subprocess.run(
+                    [
+                        "sacct",
+                        "-j",
+                        str(job_id),
+                        "--format=JobID,JobName,State,ExitCode,NodeList,Elapsed",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if acct.returncode == 0 and acct.stdout.strip():
+                    output = acct.stdout
+
+        return output
 
     def cancel(self, job_id: str) -> str:
         if not self.scheduler_info.cancel_command:
