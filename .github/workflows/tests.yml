@@ -26,9 +26,50 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ".[dev]"
+          python -m pip install ".[dev,pangenome]"
 
       - name: Run tests
         env:
           MPLBACKEND: Agg
         run: python -m pytest tests -v
+
+  # Every external tool from conda; package from this commit (environment-dev.yml).
+  conda:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: environment-dev.yml
+          cache-environment: true
+
+      - name: Check external tools
+        run: |
+          python - <<'PY'
+          from plantvarfilter.core.tools import TOOL_SPECS, resolve_tool_info
+          for name in TOOL_SPECS:
+              info = resolve_tool_info(name)
+              assert info is not None, f"{name} missing"
+              print(f"{name:14s} {info.version}")
+          PY
+
+      - name: Run tests
+        env:
+          MPLBACKEND: Agg
+        run: python -m pytest tests -v -rs
+
+  # Container image (Dockerfile) builds and passes the tests inside.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t plantomicsgwas:ci .
+
+      - name: Run tests in the container
+        run: docker run --rm -e MPLBACKEND=Agg plantomicsgwas:ci python -m pytest /opt/plantomicsgwas/tests -q -rs

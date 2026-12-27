@@ -1,0 +1,46 @@
+# PlantOmicsGWAS development environment
+#
+# Same external tools as environment.yml, but the package is an editable
+# install of this checkout (with the test suite). Used by developers, the
+# CI and the container build. From the repository root:
+#
+#   conda env create -f environment-dev.yml
+#   conda activate plantomicsgwas-dev
+#   python -m pytest tests
+#
+# Users install the released package with environment.yml instead.
+#
+# Linux and macOS (Intel and Apple silicon through Rosetta for some tools).
+# On Windows use WSL2: several bioconda tools have no native Windows build.
+
+name: plantomicsgwas-dev
+
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults            # ignore the 'defaults' channel from ~/.condarc
+
+dependencies:
+  - python=3.11
+  - pip
+
+  # Read alignment, variant calling and VCF handling
+  - samtools>=1.17
+  - bcftools>=1.17
+  - htslib>=1.17          # bgzip, tabix
+  - bowtie2>=2.5
+  - minimap2>=2.26
+  - fastqc
+
+  # GWAS engines
+  - plink=1.90            # PLINK 1.9: LD pruning, PCA, clumping
+  - plink2               # PLINK 2: GLM
+
+  # Pangenome graphs
+  - vg>=1.50
+  - minigraph>=0.20
+
+  # Python package (editable install of this checkout) with the pangenome
+  # extra (cyvcf2) and the test suite.
+  - pip:
+      - -e ".[pangenome,dev]"

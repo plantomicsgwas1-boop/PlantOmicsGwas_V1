@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "PlantOmicsGwas"
-version = "1.0.3"
+version = "1.3.0"
 description = "Integrated GWAS, genomic prediction, pangenome analysis, GUI, CLI, Compute Engine, and HPC workflows for plant genomics."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
@@ -61,7 +61,10 @@ dependencies = [
     "pysnptools>=0.5",
     "fastlmm>=0.6.13",
     "geneview>=0.1",
-    "xgboost>=2.0",
+    # CPU-only XGBoost (5 MB) instead of the CUDA build (~240 MB) on Linux
+    # and Windows; macOS has no separate CPU package and no CUDA build.
+    "xgboost-cpu>=2.1.1; platform_system != 'Darwin'",
+    "xgboost>=2.1; platform_system == 'Darwin'",
     "dearpygui>=1.11",
     "dearpygui-ext>=0.9"
 ]
@@ -114,10 +117,14 @@ where = ["."]
 include = ["plantvarfilter*"]
 
 
+# External tools (bcftools, samtools, PLINK, ...) are no longer bundled:
+# they come from conda (environment.yml) or the system PATH.
 [tool.setuptools.package-data]
+# Only the files the GUI loads; README screenshots and example results in
+# assets/ stay in the repository but are not installed.
 plantvarfilter = [
-    "assets/**/*",
-    "linux/*",
-    "linux/lib/*",
+    "assets/logo.png",
+    "assets/logo_lab.png",
+    "assets/fonts/*",
     "install_plantomicsgwas.sh"
 ]

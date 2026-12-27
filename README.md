@@ -643,7 +643,7 @@ PlantOmicsGwas/
 │   ├── pangenome_module/    # PAV matrix, VCF-to-PAV, Pan-GWAS statistics
 │   ├── preanalysis/         # Reference manager, aligner, FASTQ QC
 │   ├── ui/                  # Desktop GUI pages and components
-│   ├── linux/                      # Bundled Linux binaries (fallback only)
+│   ├── linux/                      # Compatibility import layer (no binaries since 1.3)
 │   ├── install_plantomicsgwas.sh   # Bundled one-shot environment installer
 │   └── setup_env.py                # `plantomicsgwas-setup-env` entry point
 ├── examples/                # Example configs
@@ -657,8 +657,8 @@ PlantOmicsGwas/
 **"ModuleNotFoundError" when running `plantomicsgwas-compute` with a minimal install.**
 Some workflow steps require optional dependencies (`fastlmm`, `xgboost`, `pysnptools`, `cyvcf2`). Install them with `pip install "plantomicsgwas[all]"`, or use `plantomicsgwas-setup-env` which installs everything automatically.
 
-**A bundled tool (e.g. `bcftools`) fails with a `libhts.so.3` / GLIBC version error.**
-The binaries bundled under `plantvarfilter/linux/` were built on a different base system and may not run on all Linux distributions. The software automatically prefers a working system/conda installation of the same tool if one is found on your `PATH`; installing tools via the conda environment above resolves this in virtually all cases.
+**"Required external tool ... could not be found" or "... is not plink".**
+Since release 1.3, external tools (bcftools, samtools, PLINK 1.9, PLINK 2, minimap2, bowtie2, vg, minigraph) are not bundled; install them with conda (see the conda environment above). Each tool is identified from its version output, so a different program with the same name on `PATH` (for example PuTTY's `plink` SSH client, or PLINK 2 installed as `plink`) is skipped and the error message says how to install the right one. An explicit path can be set under `tools:` in the YAML configuration.
 
 **A SLURM job was cancelled with `CANCELLED AT ... DUE TO TIME LIMIT`.**
 Increase the `hpc.time` value in your config. See the timing table above for realistic estimates.

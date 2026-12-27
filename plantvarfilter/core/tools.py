@@ -7,9 +7,16 @@ command-line tools used by PlantOmicsGWAS.
 Resolution precedence
 ---------------------
 1. Explicit executable configured by the user.
-2. Executable available on the current system PATH.
-3. Compatible executable bundled with PlantOmicsGWAS.
-4. Clear ToolNotFoundError.
+2. Executables on the current system PATH, in PATH order.
+3. Compatible executable bundled with PlantOmicsGWAS (none are shipped
+   since release 1.3; tools come from conda, see environment.yml).
+4. Clear ToolNotFoundError with installation instructions.
+
+Every candidate is identified from its version output, not only started:
+another program with the same name (for example PuTTY's ``plink`` SSH
+client, or PLINK 2 installed as ``plink``) is skipped and the next
+candidate on PATH is tried. An explicitly configured executable that is
+not the expected tool is an error.
 
 This module intentionally contains no scientific workflow logic. It provides
 one consistent external-tool contract for all pipeline wrappers.
@@ -19,6 +26,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -50,6 +58,11 @@ class ToolSpec:
     config_keys: Tuple[str, ...]
     version_args: Tuple[str, ...]
     bundled: bool = True
+    # Regular expression that the version output must match (multiline,
+    # case-sensitive). None accepts any executable that starts.
+    identity: Optional[str] = None
+    # Conda package that provides the tool (conda-forge / bioconda).
+    conda_package: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -75,54 +88,72 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         executable_names=("bcftools",),
         config_keys=("bcftools",),
         version_args=("--version",),
+        identity=r"^bcftools \d",
+        conda_package="bcftools",
     ),
     "samtools": ToolSpec(
         name="samtools",
         executable_names=("samtools",),
         config_keys=("samtools",),
         version_args=("--version",),
+        identity=r"^samtools \d",
+        conda_package="samtools",
     ),
     "bgzip": ToolSpec(
         name="bgzip",
         executable_names=("bgzip",),
         config_keys=("bgzip",),
         version_args=("--version",),
+        identity=r"^bgzip \(htslib\)",
+        conda_package="htslib",
     ),
     "tabix": ToolSpec(
         name="tabix",
         executable_names=("tabix",),
         config_keys=("tabix",),
         version_args=("--version",),
+        identity=r"^tabix \(htslib\)",
+        conda_package="htslib",
     ),
     "minimap2": ToolSpec(
         name="minimap2",
         executable_names=("minimap2",),
         config_keys=("minimap2",),
         version_args=("--version",),
+        identity=r"^\d+\.\d+(?:-r\d+)?\s*$",
+        conda_package="minimap2",
     ),
     "bowtie2": ToolSpec(
         name="bowtie2",
         executable_names=("bowtie2",),
         config_keys=("bowtie2",),
         version_args=("--version",),
+        identity=r"bowtie2-align-[sl](?:-\S+)? version \d",
+        conda_package="bowtie2",
     ),
     "bowtie2-build": ToolSpec(
         name="bowtie2-build",
         executable_names=("bowtie2-build",),
         config_keys=("bowtie2-build", "bowtie2_build"),
         version_args=("--version",),
+        identity=r"bowtie2-build-[sl](?:-\S+)? version \d",
+        conda_package="bowtie2",
     ),
     "plink": ToolSpec(
         name="plink",
         executable_names=("plink",),
         config_keys=("plink", "plink1"),
         version_args=("--version",),
+        identity=r"^PLINK v1\.9",
+        conda_package="plink",
     ),
     "plink2": ToolSpec(
         name="plink2",
         executable_names=("plink2",),
         config_keys=("plink2",),
         version_args=("--version",),
+        identity=r"^PLINK v2\.",
+        conda_package="plink2",
     ),
     "fastqc": ToolSpec(
         name="fastqc",
@@ -130,6 +161,8 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         config_keys=("fastqc",),
         version_args=("--version",),
         bundled=False,
+        identity=r"^FastQC v\d",
+        conda_package="fastqc",
     ),
     "minigraph": ToolSpec(
         name="minigraph",
@@ -137,6 +170,8 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         config_keys=("minigraph",),
         version_args=("--version",),
         bundled=False,
+        identity=r"^\d+\.\d+(?:-r\d+)?\s*$",
+        conda_package="minigraph",
     ),
     "vg": ToolSpec(
         name="vg",
@@ -144,6 +179,8 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         config_keys=("vg",),
         version_args=("version",),
         bundled=False,
+        identity=r"^vg version v\d",
+        conda_package="vg",
     ),
 }
 
@@ -412,25 +449,70 @@ def _candidate_executable_names(
     )
 
 
+def _path_candidates(
+    spec: ToolSpec,
+) -> Tuple[str, ...]:
+    """
+    All executables on PATH with one of the tool's names, in PATH order.
+
+    Several programs can share a name, so later candidates are kept for
+    when an earlier one is not the expected tool.
+    """
+    found = []
+    seen = set()
+
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+
+        for executable_name in _candidate_executable_names(spec):
+            resolved = shutil.which(executable_name, path=directory)
+
+            if not resolved:
+                continue
+
+            real = str(Path(resolved).resolve())
+
+            if real not in seen:
+                seen.add(real)
+                found.append(real)
+
+    return tuple(found)
+
+
 def _resolve_from_path(
     spec: ToolSpec,
 ) -> Optional[str]:
     """
-    Resolve a tool from the current process PATH.
+    Return the first executable on PATH with one of the tool's names.
     """
-    for executable_name in _candidate_executable_names(
-        spec
-    ):
-        resolved = shutil.which(
-            executable_name
-        )
+    candidates = _path_candidates(spec)
+    return candidates[0] if candidates else None
 
-        if resolved:
-            return str(
-                Path(resolved).resolve()
-            )
 
-    return None
+def _identity_matches(
+    spec: ToolSpec,
+    process: subprocess.CompletedProcess,
+) -> bool:
+    """Whether the version output identifies the expected tool."""
+    if not spec.identity:
+        return True
+
+    text = "\n".join(
+        part for part in (process.stdout, process.stderr) if part
+    )
+    lines = "\n".join(line.strip() for line in text.splitlines())
+    return re.search(spec.identity, lines, re.MULTILINE) is not None
+
+
+def install_hint(name: str) -> str:
+    """How to install a tool with conda, for error messages."""
+    spec = _get_tool_spec(name)
+    package = spec.conda_package or spec.name
+    return (
+        f"Install it with 'conda install -c conda-forge -c bioconda {package}', "
+        "or create the PlantOmicsGWAS environment from environment.yml."
+    )
 
 
 def _ensure_bundled_executable_permission(
@@ -701,6 +783,12 @@ def validate_tool(
             f"{details}"
         )
 
+    if not _identity_matches(spec, process):
+        first = _extract_version_text(process) or "no version output"
+        raise ToolValidationError(
+            f"'{executable}' is not {spec.name}: its version output was '{first}'."
+        )
+
     return ResolvedTool(
         name=spec.name,
         path=str(
@@ -773,18 +861,30 @@ def resolve_tool_info(
             timeout=timeout,
         )
 
-    system_path = _resolve_from_path(
-        spec
-    )
+    rejected = []
 
-    if system_path is not None:
-        return _finalize_resolved_tool(
-            spec=spec,
-            executable_path=system_path,
-            source="PATH",
-            verify=verify,
-            timeout=timeout,
-        )
+    for system_path in _path_candidates(spec):
+        if not verify:
+            return _finalize_resolved_tool(
+                spec=spec,
+                executable_path=system_path,
+                source="PATH",
+                verify=False,
+                timeout=timeout,
+            )
+
+        try:
+            return _finalize_resolved_tool(
+                spec=spec,
+                executable_path=system_path,
+                source="PATH",
+                verify=True,
+                timeout=timeout,
+            )
+        except ToolValidationError as exc:
+            rejected.append(f"{system_path}: {exc}")
+
+    _REJECTED[spec.name] = tuple(rejected)
 
     bundled_path = _resolve_bundled(
         spec
@@ -799,7 +899,19 @@ def resolve_tool_info(
             timeout=timeout,
         )
 
+    if rejected and verify:
+        raise ToolValidationError(
+            f"No usable '{spec.name}' was found. Executables named "
+            f"'{spec.name}' on PATH are not the expected tool or do not run:\n  "
+            + "\n  ".join(rejected)
+            + "\n" + install_hint(spec.name)
+        )
+
     return None
+
+
+# Last rejected PATH candidates per tool (diagnostics).
+_REJECTED: Dict[str, Tuple[str, ...]] = {}
 
 
 def _finalize_resolved_tool(
@@ -845,6 +957,13 @@ def _finalize_resolved_tool(
                 f"Resolved tool '{spec.name}' from {source} at "
                 f"'{executable_path}', but its version check failed "
                 f"with exit code {process.returncode}: {details}"
+            )
+
+        if not _identity_matches(spec, process):
+            first = _extract_version_text(process) or "no version output"
+            raise ToolValidationError(
+                f"'{executable_path}' (from {source}) is not {spec.name}: "
+                f"its version output was '{first}'."
             )
 
         version = _extract_version_text(
@@ -918,29 +1037,11 @@ def require_tool(
         )
     )
 
-    bundle_dir = _platform_bundle_directory()
-
-    if bundle_dir is None:
-        bundled_message = (
-            "No bundled executable directory is defined for the "
-            f"current platform ({platform.system() or 'unknown'})."
-        )
-    elif not spec.bundled:
-        bundled_message = (
-            "This tool is not distributed as a bundled PlantOmicsGWAS "
-            "executable."
-        )
-    else:
-        bundled_message = (
-            f"No usable bundled executable was found under '{bundle_dir}'."
-        )
-
     raise ToolNotFoundError(
-        f"Required external tool '{spec.name}' could not be resolved. "
+        f"Required external tool '{spec.name}' could not be found. "
         f"Searched executable name(s): {searched_names}. "
-        "Provide an explicit executable under config['tools'], install "
-        "the tool on PATH, or install a supported PlantOmicsGWAS bundle. "
-        f"{bundled_message}"
+        f"{install_hint(spec.name)} An explicit path can also be set "
+        "under config['tools']."
     )
 
 
@@ -1082,6 +1183,7 @@ def list_registered_tools() -> Tuple[str, ...]:
 
 
 __all__ = [
+    "install_hint",
     "ExternalToolError",
     "ToolNotFoundError",
     "ToolValidationError",
