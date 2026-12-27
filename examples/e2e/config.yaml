@@ -1,0 +1,54 @@
+# PlantOmicsGWAS end-to-end example: reads of 60 samples -> VCF -> GWAS,
+# genomic prediction and gene annotation.
+#
+#   python make_data.py                                  # simulated data in ./data
+#   plantomicsgwas-compute run --config config.yaml      # local run
+#   plantomicsgwas-compute submit --config config.yaml   # HPC run (fill the hpc section)
+#
+# FASTQ files are paired by name (<sample>_R1/_R2). To name samples and files
+# explicitly, replace fastq_dir with  samples_file: data/samples.tsv
+
+project:
+  name: e2e_example
+  description: Reads to GWAS on a simulated population of 60 samples
+  version: 1.0
+
+input:
+  reference_fasta: data/reference/genome.fa
+  fastq_dir: data/fastq
+  phenotype_file: data/pheno.txt
+  gff_file: data/genes.gtf
+
+output:
+  dir: results
+
+compute:
+  threads: 2
+  memory: 4G
+
+steps:
+  reference_indexing: true
+  fastq_qc: true
+  alignment: true
+  bam_processing: true
+  variant_calling: true
+  bcftools_processing: true
+  vcf_to_plink: true
+  gwas: true
+  genomic_prediction: true
+  annotation: true
+
+gwas:
+  method: FaST-LMM
+
+hpc:
+  scheduler: slurm
+  job_name: plantomics_e2e
+  partition: cpu
+  nodes: 1
+  tasks_per_node: 1
+  cpus_per_task: 2
+  memory: 4G
+  time: "01:00:00"
+  conda_env:
+  container:

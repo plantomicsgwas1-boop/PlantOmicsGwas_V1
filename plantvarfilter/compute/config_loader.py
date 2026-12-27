@@ -47,6 +47,7 @@ INPUT_ALIASES = {
         "fastq_dir",
         "reads_dir",
         "raw_reads",
+        "samples_file",
     ],
     "reads1": [
         "reads1",

@@ -32,6 +32,7 @@ from plantvarfilter.helpers import HELPERS
 
 
 SUPPORTED_ALGORITHMS = {
+    "GBLUP",
     "LMM",
     "RandomForest",
     "XGBoost",
@@ -40,6 +41,11 @@ SUPPORTED_ALGORITHMS = {
 
 
 ALGORITHM_ALIASES = {
+    "gblup": "GBLUP",
+    "rrblup": "GBLUP",
+    "rr-blup": "GBLUP",
+    "blup": "GBLUP",
+
     "lmm": "LMM",
     "gp_lmm": "LMM",
     "fast-lmm": "LMM",
@@ -56,7 +62,12 @@ ALGORITHM_ALIASES = {
 
     "ridge": "Ridge",
     "ridge regression": "Ridge",
+    "random_forest": "RandomForest",
 }
+
+# GBLUP (REML-estimated ridge penalty) is the standard genomic prediction
+# model and the default when no algorithm is configured.
+DEFAULT_ALGORITHM = "GBLUP"
 
 
 class GenomicPredictionWrapperError(RuntimeError):
@@ -79,15 +90,25 @@ def _require_nonempty_file(path: Any, label: str) -> Path:
 
 
 def _get_prediction_config(context: PipelineContext) -> Dict[str, Any]:
-    cfg = context.config.get("prediction", {})
+    """Settings from the 'genomic_prediction' section (step name) or the
+    older 'prediction' section; 'model' is accepted for 'algorithm'."""
+    cfg: Dict[str, Any] = {}
 
-    if cfg is None:
-        return {}
+    for section in ("prediction", "genomic_prediction"):
+        value = context.config.get(section)
 
-    if not isinstance(cfg, dict):
-        raise ValueError(
-            "Configuration section 'prediction' must be a mapping."
-        )
+        if value is None:
+            continue
+
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"Configuration section '{section}' must be a mapping."
+            )
+
+        cfg.update(value)
+
+    if "algorithm" not in cfg and "model" in cfg:
+        cfg["algorithm"] = cfg["model"]
 
     return cfg
 
@@ -175,7 +196,7 @@ def _get_phenotype(context: PipelineContext) -> str:
 
 def _normalise_algorithm(value: Any) -> str:
     if value is None:
-        return "XGBoost"
+        return DEFAULT_ALGORITHM
 
     text = str(value).strip()
 
@@ -303,7 +324,7 @@ class GenomicPredictionStep(PipelineStep):
                 context,
                 cfg,
                 "algorithm",
-                "XGBoost",
+                DEFAULT_ALGORITHM,
             )
         )
 
@@ -465,6 +486,18 @@ class GenomicPredictionStep(PipelineStep):
                     chrom_mapping=chrom_mapping,
                 )
 
+            elif algorithm == "GBLUP":
+                gp_df = predictor.run_gp_gblup(
+                    bed_fixed=bed,
+                    pheno=pheno,
+                    bed_file=bed_file,
+                    test_size=test_size,
+                    genomic_predict_name=str(out_csv),
+                    chrom_mapping=chrom_mapping,
+                    add_log=print,
+                    model_nr=model_nr,
+                )
+
             elif algorithm == "RandomForest":
                 gp_df = predictor.run_gp_rf(
                     bed_fixed=bed,
@@ -503,7 +536,7 @@ class GenomicPredictionStep(PipelineStep):
                     chrom_mapping=chrom_mapping,
                     add_log=print,
                     model_nr=model_nr,
-                    max_depth=max_depth,
+                    max_dep_set=max_depth,
                     nr_jobs=nr_jobs,
                 )
 
@@ -520,7 +553,8 @@ class GenomicPredictionStep(PipelineStep):
                 raise
 
             raise GenomicPredictionWrapperError(
-                f"Genomic prediction failed using {algorithm}."
+                f"Genomic prediction failed using {algorithm}: "
+                f"{type(exc).__name__}: {exc}"
             ) from exc
 
         if not isinstance(

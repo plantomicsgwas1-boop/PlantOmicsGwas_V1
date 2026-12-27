@@ -75,7 +75,7 @@ WORKFLOW_STEPS: Dict[str, WorkflowStep] = {
         dependencies=[],
         required_inputs=["reference_fasta"],
         optional_inputs=["index_prefix"],
-        outputs=["reference_index"],
+        outputs=["reference_index", "indexed_reference_fasta", "bt2_prefix", "faidx"],
     ),
 
     "fastq_qc": WorkflowStep(

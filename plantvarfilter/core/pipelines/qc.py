@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from plantvarfilter.core.context import PipelineContext
 from plantvarfilter.core.step import PipelineStep
+from plantvarfilter.core.samples import resolve_fastq_samples, run_per_sample
 from plantvarfilter.preanalysis.fastq_qc import run_fastq_qc
 
 
@@ -401,6 +402,15 @@ class FastqQCStep(PipelineStep):
             )
         )
 
+        samples = resolve_fastq_samples(
+            context,
+            long_reads=_is_long_read_platform(platform),
+        )
+
+        if samples:
+            self._execute_samples(context, samples)
+            return
+
         reads1, reads2 = self._resolve_reads(
             context,
             platform,
@@ -579,6 +589,62 @@ class FastqQCStep(PipelineStep):
 
         self.result.message = (
             f"FASTQ QC completed with verdict: {report.verdict}"
+        )
+
+
+    def _execute_samples(self, context: PipelineContext, samples) -> None:
+        """Run FASTQ QC for every sample of a multi-sample run."""
+        base = Path(context.output_dir).expanduser().resolve()
+        runs = run_per_sample(
+            self,
+            context,
+            samples,
+            overrides=lambda s: {
+                "reads1": s.reads1,
+                "reads2": s.reads2,
+                "fastq_dir": None,
+                "samples_file": None,
+            },
+            output_dir=lambda s: base / "fastq_qc" / "samples" / s.name,
+        )
+
+        out_dir = base / "fastq_qc"
+        summary = out_dir / "fastq_qc_summary.tsv"
+        reports: Dict[str, Any] = {}
+        with open(summary, "w") as handle:
+            handle.write("sample\tverdict\tn_reads\treport_txt\n")
+            for sample, outputs in zip(samples, runs):
+                report = dict(outputs["qc_reports"])
+                reports[sample.name] = report
+                handle.write(
+                    f"{sample.name}\t{report['verdict']}\t{report['n_reads']}\t"
+                    f"{report['report_txt']}\n"
+                )
+
+        verdicts = {report["verdict"] for report in reports.values()}
+        flagged = sorted(
+            name for name, report in reports.items()
+            if str(report["verdict"]).upper() not in {"PASS", "OK", "GOOD"}
+        )
+
+        self.add_output("qc_reports", reports)
+        self.add_output("fastq_qc_dir", str(out_dir))
+        self.add_output("fastq_qc_summary", str(summary))
+        self.add_output("sample_names", [sample.name for sample in samples])
+        self.add_output(
+            "fastq_qc_verdict",
+            next(iter(verdicts)) if len(verdicts) == 1 else "MIXED",
+        )
+
+        if flagged:
+            self.warning(
+                f"{len(flagged)} of {len(samples)} samples were not marked PASS: "
+                + ", ".join(flagged[:10])
+                + (" ..." if len(flagged) > 10 else "")
+            )
+
+        self.result.message = (
+            f"FASTQ QC completed for {len(samples)} samples; summary: {summary}"
         )
 
 

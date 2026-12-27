@@ -328,7 +328,8 @@ class VariantCallingStep(PipelineStep):
 
     def execute(self, context: PipelineContext) -> None:
         reference = (
-            context.get_input("reference_fasta")
+            context.get_input("indexed_reference_fasta")
+            or context.get_input("reference_fasta")
             or context.get_input("reference")
             or context.get_input("genome")
         )
@@ -423,7 +424,6 @@ class VariantCallingStep(PipelineStep):
 
         self.add_output("variants_dir", str(out_dir))
         self.add_output("raw_vcf", str(vcf_path))
-        self.add_output("vcf", str(vcf_path))
 
         if index_path is not None:
             self.add_output("raw_vcf_index", str(index_path))
@@ -504,7 +504,8 @@ class BCFtoolsProcessingStep(PipelineStep):
         legacy_vcf_cfg = _config_section(context, "vcf")
 
         ref_fasta = (
-            context.get_input("reference_fasta")
+            context.get_input("indexed_reference_fasta")
+            or context.get_input("reference_fasta")
             or context.get_input("reference")
             or context.get_input("genome")
             or cfg.get("reference_fasta")
@@ -539,7 +540,9 @@ class BCFtoolsProcessingStep(PipelineStep):
                 context,
                 "split_multiallelic",
                 section=cfg,
-                default=False,
+                # GWAS, prediction and PLINK conversion need biallelic records;
+                # each ALT allele of a multiallelic site becomes its own record.
+                default=True,
             ),
             "bcftools_processing.split_multiallelic",
         )
@@ -753,7 +756,6 @@ class BCFtoolsProcessingStep(PipelineStep):
 
         self.add_output("variants_dir", str(out_dir))
         self.add_output("filtered_vcf", str(final_vcf_path))
-        self.add_output("vcf", str(final_vcf_path))
 
         if stats_path:
             stats_file = _require_nonempty_file(

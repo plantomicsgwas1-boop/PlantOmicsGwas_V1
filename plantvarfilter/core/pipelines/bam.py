@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from plantvarfilter.core.context import PipelineContext
 from plantvarfilter.core.step import PipelineStep
+from plantvarfilter.core.samples import run_per_sample
 from plantvarfilter.samtools_utils import Samtools
 
 
@@ -196,6 +197,12 @@ class BamProcessingStep(PipelineStep):
 
     def execute(self, context: PipelineContext) -> None:
         cfg = _get_config(context)
+
+        alignments = context.get_input("alignment_bams")
+
+        if isinstance(alignments, (list, tuple)) and len(alignments) > 1:
+            self._execute_samples(context, [str(path) for path in alignments])
+            return
 
         input_path = self._resolve_input_alignment(context)
 
@@ -402,6 +409,33 @@ class BamProcessingStep(PipelineStep):
 
         self.result.message = (
             "BAM processing completed successfully."
+        )
+
+
+    def _execute_samples(self, context: PipelineContext, alignments) -> None:
+        """Process the BAM of every sample of a multi-sample run."""
+        runs = run_per_sample(
+            self,
+            context,
+            alignments,
+            overrides=lambda bam: {
+                "bam_file": bam,
+                "alignment_bams": None,
+                "alignment_bam": None,
+                "bam": None,
+                "final_bam": None,
+                "out_prefix": Path(bam).stem,
+            },
+            label=lambda bam: Path(bam).stem,
+        )
+
+        final_bams = [outputs["final_bam"] for outputs in runs]
+        indexes = [outputs["bam_index"] for outputs in runs]
+        self.add_output("bam_processing_dir", str(runs[0]["bam_processing_dir"]))
+        self.add_output("final_bams", final_bams)
+        self.add_output("bam_indexes", indexes)
+        self.result.message = (
+            f"BAM processing completed for {len(final_bams)} samples."
         )
 
 
