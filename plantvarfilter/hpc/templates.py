@@ -32,11 +32,39 @@ def _abs(path: str) -> str:
 
 
 def _conda_activate(hpc: Dict) -> str:
+    """Shell lines that make the conda environment available in a batch job.
+
+    Batch jobs run non-interactive shells, where ~/.bashrc usually returns
+    before the 'conda init' block, so 'conda activate' alone fails. An
+    environment given as a path is put on PATH directly (no conda needed on
+    the compute node); a name is activated through 'conda shell.bash hook'.
+    """
     if hpc.get("container"):
         return ""  # the container image already provides the environment
-    if hpc.get("conda_env"):
-        return f"conda activate {hpc['conda_env']}"
-    return ""
+    env = hpc.get("conda_env")
+    if not env:
+        return ""
+    env = str(env).strip()
+    return dedent(
+        f"""\
+        PLANTOMICS_ENV="{env}"
+        if [ -d "$PLANTOMICS_ENV/bin" ]; then
+            export CONDA_PREFIX="$PLANTOMICS_ENV"
+            export PATH="$PLANTOMICS_ENV/bin:$PATH"
+        else
+            if ! command -v conda >/dev/null 2>&1; then
+                set +e; source ~/.bashrc >/dev/null 2>&1; set -e
+            fi
+            if ! command -v conda >/dev/null 2>&1; then
+                echo "ERROR: conda not found; set hpc.conda_env to the environment path" >&2
+                exit 1
+            fi
+            eval "$(conda shell.bash hook)"
+            conda activate "$PLANTOMICS_ENV"
+        fi
+        echo "Python: $(command -v python)"
+        """
+    )
 
 
 CONTAINER_RUNTIMES = ("apptainer", "singularity")
@@ -134,8 +162,6 @@ echo "======================================"
 
 cd "{workdir}"
 
-source ~/.bashrc
-
 {_conda_activate(hpc)}
 
 {_array_env_block(config)}
@@ -178,8 +204,6 @@ echo "======================================"
 
 cd "{workdir}"
 
-source ~/.bashrc
-
 {_conda_activate(hpc)}
 
 {_array_env_block(config)}
@@ -220,8 +244,6 @@ echo " Scheduler: LSF"
 echo "======================================"
 
 cd "{workdir}"
-
-source ~/.bashrc
 
 {_conda_activate(hpc)}
 
