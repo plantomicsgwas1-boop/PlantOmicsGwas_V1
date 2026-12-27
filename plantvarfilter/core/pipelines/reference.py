@@ -367,8 +367,10 @@ class ReferenceIndexingStep(PipelineStep):
             str(reference_dir),
         )
 
+        # Published under its own name: the user's reference_fasta input stays
+        # as given, and downstream steps prefer this indexed copy.
         self.add_output(
-            "reference_fasta",
+            "indexed_reference_fasta",
             str(indexed_reference),
         )
 

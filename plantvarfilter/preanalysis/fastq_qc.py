@@ -318,7 +318,7 @@ def _run_fastqc_if_available(
 
     cmd = [
         fastqc,
-        "-o",
+        "--outdir",  # FastQC 0.13 dropped -o; --outdir works in all versions
         str(out_dir),
         "-f",
         "fastq",

@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from plantvarfilter.core.context import PipelineContext
 from plantvarfilter.core.step import PipelineStep
+from plantvarfilter.core.samples import resolve_fastq_samples, run_per_sample
 from plantvarfilter.preanalysis.aligner import Aligner
 
 
@@ -372,6 +373,7 @@ class AlignmentStep(PipelineStep):
             context.get_input("bt2_prefix")
             or context.get_input("reference_bt2")
             or context.get_input("reference_index")
+            or context.get_input("indexed_reference_fasta")
             or context.get_input("reference_fasta")
             or context.get_input("reference")
         )
@@ -495,6 +497,15 @@ class AlignmentStep(PipelineStep):
         )
 
         platform = _normalize_platform(platform_value)
+
+        samples = resolve_fastq_samples(
+            context,
+            long_reads=_is_long_read_platform(platform),
+        )
+
+        if samples:
+            self._execute_samples(context, cfg, platform, samples)
+            return
 
         reads1, reads2 = self._resolve_reads(
             context,
@@ -682,6 +693,43 @@ class AlignmentStep(PipelineStep):
             f"Alignment completed using {result.tool} "
             f"in {elapsed:.2f} seconds."
         )
+
+
+    def _execute_samples(self, context, cfg, platform, samples) -> None:
+        """Align every sample of a multi-sample run to the same reference.
+
+        Each sample gets its own BAM named after it and a read group with
+        ID and SM set to the sample name, so variant calling labels the
+        genotype columns with the sample names.
+        """
+        rg_platform = (
+            "ONT" if platform in {"ont", "nanopore"}
+            else "PACBIO" if _is_long_read_platform(platform)
+            else "ILLUMINA"
+        )
+        runs = run_per_sample(
+            self,
+            context,
+            samples,
+            overrides=lambda s: {
+                "reads1": s.reads1,
+                "reads2": s.reads2,
+                "fastq_dir": None,
+                "samples_file": None,
+                "out_prefix": s.name,
+                "read_group": {"ID": s.name, "SM": s.name, "PL": rg_platform},
+            },
+        )
+
+        bams = [outputs["bam"] for outputs in runs]
+        self.add_output("alignment_dir", str(Path(runs[0]["alignment_dir"])))
+        self.add_output("alignment_bams", bams)
+        self.add_output("alignment_bais", [outputs["bai"] for outputs in runs])
+        self.add_output("flagstats", [outputs["flagstat"] for outputs in runs])
+        self.add_output("sample_names", [sample.name for sample in samples])
+        self.add_output("alignment_tool", str(runs[0]["alignment_tool"]))
+        self.add_output("alignment_platform", platform)
+        self.result.message = f"Aligned {len(samples)} samples."
 
 
 def create_step() -> AlignmentStep:
