@@ -36,8 +36,10 @@ def _missing_tools():
     missing = []
     for name in TOOLS:
         try:
-            resolve_tool_info(name)
-        except (ToolValidationError, Exception):
+            found = resolve_tool_info(name)
+        except ToolValidationError:
+            found = None
+        if found is None:  # resolve_tool_info returns None when a tool is absent
             missing.append(name)
     return missing
 
