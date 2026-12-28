@@ -8,7 +8,10 @@ GWAS through the same handler as the Run GWAS button.
 import numpy as np
 import pytest
 
-dpg = pytest.importorskip("dearpygui.dearpygui")
+try:
+    import dearpygui.dearpygui as dpg
+except ImportError as exc:  # not installed, or no display libraries (e.g. libX11 in a container)
+    pytest.skip(f"dearpygui unavailable: {exc}", allow_module_level=True)
 
 from pysnptools.snpreader import Bed, SnpData  # noqa: E402
 
