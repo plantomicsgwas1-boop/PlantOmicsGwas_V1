@@ -2212,6 +2212,7 @@ def page_gwas(app, parent):
                     label="Analysis Algorithms",
                     items=[
                         "FaST-LMM",
+                        "FarmCPU",
                         "Linear regression",
                         "Ridge Regression",
                         "Random Forest (AI)",
@@ -2222,11 +2223,46 @@ def page_gwas(app, parent):
                     width=260,
                     default_value="FaST-LMM",
                     tag="gwas_algorithm_combo",
+                    callback=_on_gwas_algorithm_changed,
                 )
                 app._inputs.append(app.gwas_combo)
 
                 with dpg.tooltip(app.gwas_combo):
                     dpg.add_text("Choose the GWAS method to run on the selected data.")
+
+                dpg.add_spacer(height=6)
+                app.gwas_n_pcs = dpg.add_input_int(
+                    label="Principal components (PCs)",
+                    width=260,
+                    min_value=0,
+                    max_value=20,
+                    min_clamped=True,
+                    max_clamped=True,
+                    default_value=0,
+                    tag="gwas_n_pcs",
+                )
+                app._inputs.append(app.gwas_n_pcs)
+
+                with dpg.tooltip(app.gwas_n_pcs):
+                    dpg.add_text(
+                        "LD-pruned genotype PCs added as covariates against population structure.\n"
+                        "Set automatically when the algorithm changes: 3 for FarmCPU, linear\n"
+                        "regression, GLM and SAIGE; 0 for FaST-LMM, whose kinship term already\n"
+                        "accounts for structure."
+                    )
+
+                app.gwas_farmcpu_iter = dpg.add_input_int(
+                    label="FarmCPU max iterations",
+                    width=260,
+                    min_value=1,
+                    max_value=50,
+                    min_clamped=True,
+                    max_clamped=True,
+                    default_value=10,
+                    tag="gwas_farmcpu_iter",
+                    show=False,
+                )
+                app._inputs.append(app.gwas_farmcpu_iter)
 
                 dpg.add_spacer(height=8)
                 app.snp_limit = dpg.add_input_int(
@@ -2308,6 +2344,74 @@ def page_gwas(app, parent):
                 with dpg.tooltip(app.region_end):
                     dpg.add_text("End genomic coordinate for region-based GWAS (optional).")
 
+                dpg.add_spacer(height=10)
+                dpg.add_text("Loci and candidate genes", color=(150, 150, 255))
+
+                app.gwas_peaks_enable = dpg.add_checkbox(
+                    label="Find loci and candidate genes after the scan",
+                    default_value=True,
+                    tag="gwas_peaks_enable",
+                )
+                with dpg.tooltip(app.gwas_peaks_enable):
+                    dpg.add_text(
+                        "PLINK-style LD clumping of the results into loci. With a GTF/GFF\n"
+                        "selected, each locus is mapped to the genes it overlaps."
+                    )
+
+                app.gwas_clump_p1 = dpg.add_input_text(
+                    label="Lead p-value (p1; empty = Bonferroni)",
+                    width=260,
+                    default_value="",
+                    tag="gwas_clump_p1",
+                )
+                app.gwas_clump_p2 = dpg.add_input_float(
+                    label="Secondary p-value (p2)",
+                    width=260,
+                    default_value=0.01,
+                    format="%.4g",
+                    step=0,
+                    tag="gwas_clump_p2",
+                )
+                app.gwas_clump_r2 = dpg.add_input_float(
+                    label="LD r2",
+                    width=260,
+                    default_value=0.2,
+                    min_value=0.0,
+                    max_value=1.0,
+                    min_clamped=True,
+                    max_clamped=True,
+                    step=0.05,
+                    format="%.2f",
+                    tag="gwas_clump_r2",
+                )
+                app.gwas_clump_kb = dpg.add_input_int(
+                    label="Clump window (kb)",
+                    width=260,
+                    min_value=1,
+                    min_clamped=True,
+                    step=50,
+                    default_value=250,
+                    tag="gwas_clump_kb",
+                )
+                app.gwas_flank_kb = dpg.add_input_int(
+                    label="Gene flank (kb)",
+                    width=260,
+                    min_value=0,
+                    min_clamped=True,
+                    step=5,
+                    default_value=10,
+                    tag="gwas_flank_kb",
+                )
+                for item in (
+                    app.gwas_peaks_enable,
+                    app.gwas_clump_p1,
+                    app.gwas_clump_p2,
+                    app.gwas_clump_r2,
+                    app.gwas_clump_kb,
+                    app.gwas_flank_kb,
+                ):
+                    app._inputs.append(item)
+
                 dpg.add_spacer(height=14)
                 gwas_btn = dpg.add_button(
                     label="Run GWAS",
@@ -2342,6 +2446,27 @@ def page_gwas(app, parent):
         )
 
     return "page_gwas"
+
+
+# Algorithms without a kinship term get 3 PCs by default (as on the command line).
+_GWAS_PC_DEFAULT_ALGORITHMS = {
+    "FarmCPU",
+    "Linear regression",
+    "GLM (PLINK2)",
+    "SAIGE (mixed model)",
+}
+
+
+def _on_gwas_algorithm_changed(sender, app_data, user_data=None):
+    algorithm = str(app_data or "")
+    dpg.set_value(
+        "gwas_n_pcs",
+        3 if algorithm in _GWAS_PC_DEFAULT_ALGORITHMS else 0,
+    )
+    dpg.configure_item(
+        "gwas_farmcpu_iter",
+        show=(algorithm == "FarmCPU"),
+    )
 
 
 def _on_run_gwas(sender, app_data, user_data):
@@ -2652,6 +2777,7 @@ def page_batch_gwas(app, parent):
                     label="Algorithm",
                     items=[
                         "FaST-LMM",
+                        "FarmCPU",
                         "Linear regression",
                         "Ridge Regression",
                         "Random Forest (AI)",
