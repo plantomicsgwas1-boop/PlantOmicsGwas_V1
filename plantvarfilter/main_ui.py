@@ -4022,7 +4022,22 @@ class GWASApp:
                 )
             )
 
-            if algorithm == "GP_LMM":
+            if algorithm == "GBLUP (REML)":
+                result = (
+                    self.genomic_predict_class
+                    .run_gp_gblup(
+                        bed_fixed=bed_fixed,
+                        pheno=pheno,
+                        bed_file=bed_path,
+                        test_size=test_size,
+                        genomic_predict_name=self.genomic_predict_name,
+                        chrom_mapping=chrom_mapping,
+                        add_log=self.add_log,
+                        model_nr=model_nr,
+                    )
+                )
+
+            elif algorithm == "GP_LMM":
                 result = (
                     self.genomic_predict_class
                     .run_lmm_gp(

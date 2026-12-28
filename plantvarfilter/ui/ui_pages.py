@@ -657,6 +657,20 @@ def page_pangwas(app, parent):
                 dpg.add_text("", tag="pangwas_pheno_path_lbl", wrap=520)
                 dpg.add_input_text(tag="pangwas_pheno_path", show=False)
 
+                dpg.add_spacer(height=6)
+                dpg.add_text(
+                    "Gene presence/absence (optional): OrthoFinder\n"
+                    "Orthogroups.GeneCount.tsv or Orthogroups.tsv",
+                    color=(170, 170, 170),
+                )
+                _file_input_row(
+                    "Orthogroups:",
+                    "pangwas_og",
+                    parent,
+                    (".tsv", ".txt", ".*"),
+                    app=app,
+                )
+
                 _dir_input_row(
                     "Output folder (optional):",
                     "pangwas_out_dir",
@@ -675,7 +689,59 @@ def page_pangwas(app, parent):
                     label="Algorithm",
                     width=360,
                     tag="pangwas_algo_combo",
+                    callback=_on_pangwas_algorithm_changed,
+                    user_data={"app": app},
                 )
+
+                dpg.add_combo(
+                    list(_PANGWAS_ENCODINGS),
+                    default_value=next(iter(_PANGWAS_ENCODINGS)),
+                    label="Allele coding (VCF)",
+                    width=360,
+                    tag="pangwas_encoding",
+                )
+
+                dpg.add_checkbox(
+                    label="Joint test per site (F-test across a site's alleles)",
+                    default_value=True,
+                    tag="pangwas_site_tests",
+                )
+                with dpg.tooltip("pangwas_site_tests"):
+                    dpg.add_text(
+                        "For multi-allelic sites, also test all ALT alleles of the site\n"
+                        "together. Mixed-model and linear-model methods only."
+                    )
+
+                dpg.add_checkbox(
+                    label="Joint model: SNP + indel + SV + gene PAV layers",
+                    default_value=False,
+                    tag="pangwas_joint",
+                )
+                with dpg.tooltip("pangwas_joint"):
+                    dpg.add_text(
+                        "Tests every marker type on the same samples, covariates and\n"
+                        "null model (kinship from SNPs for the mixed model), so results\n"
+                        "for SNPs, indels, SVs and gene PAV are directly comparable.\n"
+                        "Gene PAV is included when an orthogroups file is chosen."
+                    )
+
+                dpg.add_input_int(
+                    label="Principal components (PCs)",
+                    width=220,
+                    default_value=0,
+                    min_value=0,
+                    max_value=20,
+                    min_clamped=True,
+                    max_clamped=True,
+                    tag="pangwas_n_pcs",
+                )
+                with dpg.tooltip("pangwas_n_pcs"):
+                    dpg.add_text(
+                        "Genotype PCs added as covariates against population structure.\n"
+                        "Set automatically: 3 for linear/logistic models, 0 for the\n"
+                        "mixed model (its kinship already accounts for structure).\n"
+                        "Baseline tests take no covariates."
+                    )
 
                 dpg.add_input_text(
                     label="Trait column name",
@@ -712,6 +778,27 @@ def page_pangwas(app, parent):
     return "page_pangwas"
 
 
+_PANGWAS_ENCODINGS = {
+    "Allele (one test per ALT allele)": "allele",
+    "Dosage (ALT allele count)": "dosage",
+    "Site (any non-reference allele; v1.0.3)": "site",
+}
+
+
+def _on_pangwas_algorithm_changed(sender, app_data, user_data=None):
+    app = (user_data or {}).get("app")
+    category = None
+    if app is not None and app_data in getattr(app, "_pangwas_algo_map", {}):
+        category = app._pangwas_algo_map[app_data][0]
+    dpg.set_value("pangwas_n_pcs", 3 if category == "glm" else 0)
+
+
+from plantvarfilter.pangenome_module.pangwas_job import (  # noqa: E402
+    genotype_pcs as _genotype_pcs,
+    run_pangwas_job,
+)
+
+
 def _on_run_pangwas(sender, app_data, user_data):
     app = user_data.get("app")
     if app is None:
@@ -727,6 +814,7 @@ def _on_run_pangwas(sender, app_data, user_data):
     try:
         vcf_path = app._get_appdata_path_safe(app.vcf_app_data)
         pheno_path = app._get_appdata_path_safe(app.pheno_app_data)
+        orthogroups_path = (dpg.get_value("input_pangwas_og") or "").strip() or None
         trait = (dpg.get_value("pangwas_trait_name") or "").strip()
         max_vars = int(dpg.get_value("pangwas_max_variants") or 0)
 
@@ -738,9 +826,23 @@ def _on_run_pangwas(sender, app_data, user_data):
 
         out_dir = dpg.get_value("input_pangwas_out_dir") or str(Path(pheno_path).parent)
 
-        # basic validation
-        if not vcf_path or not Path(vcf_path).exists():
-            raise FileNotFoundError(f"VCF not found: {vcf_path}")
+        options = dict(
+            vcf_path=vcf_path if vcf_path and Path(vcf_path).exists() else None,
+            orthogroups_path=orthogroups_path,
+            pheno_path=pheno_path,
+            trait=trait,
+            category=category,
+            method=method,
+            encoding=_PANGWAS_ENCODINGS[dpg.get_value("pangwas_encoding")],
+            max_variants=max_vars,
+            joint=bool(dpg.get_value("pangwas_joint")),
+            site_tests=bool(dpg.get_value("pangwas_site_tests")),
+            n_pcs=int(dpg.get_value("pangwas_n_pcs") or 0),
+            out_dir=out_dir,
+        )
+
+        if not options["vcf_path"] and not orthogroups_path:
+            raise FileNotFoundError("Choose a VCF, an orthogroups file, or both.")
         if not pheno_path or not Path(pheno_path).exists():
             raise FileNotFoundError(f"Phenotype not found: {pheno_path}")
         if not trait:
@@ -748,41 +850,15 @@ def _on_run_pangwas(sender, app_data, user_data):
 
         app.ensure_log_window(show=True)
         app.add_log("[panGWAS] Starting analysis")
-        app.add_log(f"[panGWAS] VCF: {vcf_path}")
-        app.add_log(f"[panGWAS] Pheno: {pheno_path}")
-        app.add_log(f"[panGWAS] Trait: {trait}")
+        for key in ("vcf_path", "orthogroups_path", "pheno_path", "trait", "encoding",
+                    "joint", "site_tests", "n_pcs", "max_variants"):
+            app.add_log(f"[panGWAS] {key}: {options[key]}")
         app.add_log(f"[panGWAS] Algo: {category}/{method}")
-        app.add_log(f"[panGWAS] Max variants: {max_vars}")
 
         task_key = f"pangwas_run_{int(time.time())}"
 
         def task():
-            from plantvarfilter.pangenome_module.vcf_pav_builder import VariantPAVBuilder
-            from plantvarfilter.pangenome_module.pangwas_pipeline import (
-                load_phenotype,
-                run_pangwas,
-            )
-
-            print("[panGWAS][DEBUG] task() ENTERED")
-
-            print("[panGWAS] Building PAV matrix…")
-            pav = VariantPAVBuilder(
-                vcf_path=vcf_path,
-                max_variants=max_vars,
-            ).build_matrix()
-
-            print("[panGWAS] Loading phenotype…")
-            y = load_phenotype(pheno_path, trait)
-
-            print("[panGWAS] Running association test…")
-            res = run_pangwas(pav, y, category, method)
-
-            Path(out_dir).mkdir(parents=True, exist_ok=True)
-            out_csv = Path(out_dir) / f"pangwas_{trait}_{category}_{method}.csv"
-            res.to_csv(out_csv, index=False)
-
-            print(f"[panGWAS] Results written: {out_csv}")
-            return str(out_csv)
+            return run_pangwas_job(log=print, **options)["results_csv"]
 
         def on_done(out_csv):
             def ui():
@@ -833,6 +909,85 @@ def _on_run_pangwas(sender, app_data, user_data):
 
 
 
+
+# ---------------------------------------------------------------------------
+# Reads of one sample or of many (folder paired by name, or a samples table)
+# ---------------------------------------------------------------------------
+
+_READS_MODES = ["One sample", "Folder of samples", "Samples table"]
+
+
+def _reads_source_block(app, parent, key: str):
+    """Input-mode radio, folder and samples-table rows, and a sample check."""
+    dpg.add_radio_button(
+        items=_READS_MODES,
+        default_value=_READS_MODES[0],
+        horizontal=True,
+        tag=f"{key}_mode",
+        parent=parent,
+    )
+    with dpg.tooltip(f"{key}_mode"):
+        dpg.add_text(
+            "One sample: choose R1 (and R2) below.\n"
+            "Folder of samples: every FASTQ in the folder, paired by name\n"
+            "(S01_R1 / S01_R2, S01_1 / S01_2, Illumina _001).\n"
+            "Samples table: TSV/CSV with columns sample, reads1, reads2."
+        )
+    _dir_input_row("FASTQ folder:", f"{key}_dir", parent, app=app)
+    _file_input_row(
+        "Samples table:",
+        f"{key}_sheet",
+        parent,
+        (".tsv", ".csv", ".txt", ".*"),
+        app=app,
+    )
+    with dpg.group(parent=parent, horizontal=True, horizontal_spacing=12):
+        dpg.add_button(
+            label="Check samples",
+            callback=lambda: _show_detected_samples(app, key),
+        )
+        dpg.add_text("", tag=f"{key}_samples_status", wrap=700)
+
+
+def _gui_samples(key: str, platform: str):
+    """Samples for a many-sample run, or None in one-sample mode."""
+    from plantvarfilter.core.samples import discover_fastq_samples, read_samples_file
+
+    mode = dpg.get_value(f"{key}_mode")
+    long_reads = (platform or "").lower() in {"ont", "hifi", "pb"}
+
+    if mode == "Folder of samples":
+        folder = (dpg.get_value(f"input_{key}_dir") or "").strip()
+        if not folder:
+            raise ValueError("Choose the FASTQ folder.")
+        return discover_fastq_samples(folder, long_reads=long_reads)
+
+    if mode == "Samples table":
+        sheet = (dpg.get_value(f"input_{key}_sheet") or "").strip()
+        if not sheet:
+            raise ValueError("Choose the samples table.")
+        return read_samples_file(sheet)
+
+    return None
+
+
+def _show_detected_samples(app, key: str):
+    platform = dpg.get_value(f"{key}_platform") if dpg.does_item_exist(f"{key}_platform") else "illumina"
+    try:
+        samples = _gui_samples(key, platform)
+    except Exception as exc:
+        dpg.set_value(f"{key}_samples_status", f"Problem: {exc}")
+        return
+    if samples is None:
+        dpg.set_value(f"{key}_samples_status", "One-sample mode: choose R1/R2 below.")
+        return
+    paired = sum(1 for s in samples if s.reads2)
+    names = ", ".join(s.name for s in samples[:8]) + (" ..." if len(samples) > 8 else "")
+    text = f"Detected {len(samples)} samples ({paired} paired): {names}"
+    dpg.set_value(f"{key}_samples_status", text)
+    app.add_log(f"[Samples] {text}")
+
+
 def page_fastq_qc(app, parent):
     with dpg.group(parent=parent, show=False, tag="page_fastq_qc"):
         dpg.add_text("\nFASTQ Quality Control", indent=10)
@@ -846,6 +1001,8 @@ def page_fastq_qc(app, parent):
                 width=180,
                 tag="fq_platform",
             )
+
+        _reads_source_block(app, parent, "fq")
 
         _file_input_row(
             "Reads #1 (R1 or single):",
@@ -936,6 +1093,12 @@ def _on_run_fastq_qc(app):
     dpg.configure_item("btn_fq_qc", enabled=False)
 
     try:
+        platform = (dpg.get_value("fq_platform") or "illumina").lower()
+        samples = _gui_samples("fq", platform)
+        if samples is not None:
+            _run_fastq_qc_samples(app, samples, platform)
+            return
+
         r1 = dpg.get_value("input_fq_r1")
         r2 = dpg.get_value("input_fq_r2") or None
         if not r1 or not Path(r1).exists():
@@ -971,49 +1134,37 @@ def _on_run_fastq_qc(app):
         dpg.configure_item("btn_fq_qc", enabled=True)
 
 
-def _render_qc(rep: FastqQCReport):
-    dpg.delete_item("fq_qc_area", children_only=True)
-    fields = [
-        ("Platform", rep.platform),
-        ("Reads (sampled)", rep.n_reads),
-        ("Mean length", f"{rep.mean_length:.2f}"),
-        ("Median length", f"{rep.median_length:.2f}"),
-        ("GC%", f"{rep.gc_percent:.2f}"),
-        ("N%", f"{rep.n_percent:.3f}"),
-        ("Mean PHRED", "NA" if rep.mean_phred is None else f"{rep.mean_phred:.2f}"),
-        ("Verdict", rep.verdict),
-        ("Report TXT", rep.report_txt),
-    ]
-    for k, v in fields:
-        dpg.add_text(f"{k}: {v}", parent="fq_qc_area")
-    if rep.length_hist_png:
-        dpg.add_text(f"Length hist: {rep.length_hist_png}", parent="fq_qc_area")
-    if rep.gc_hist_png:
-        dpg.add_text(f"GC% hist: {rep.gc_hist_png}", parent="fq_qc_area")
-    if rep.per_cycle_q_mean_png:
-        dpg.add_text(f"Per-cycle mean PHRED: {rep.per_cycle_q_mean_png}", parent="fq_qc_area")
-    dpg.add_spacer(height=6, parent="fq_qc_area")
-    out_dir = str(Path(rep.report_txt).parent)
-    dpg.add_button(label="Open QC folder", parent="fq_qc_area",
-                   callback=lambda: _open_in_os(out_dir))
-
-
-def _on_run_fastq_qc(app):
-    if not _HAS_PRE:
-        app.add_log("[FQ-QC] Preanalysis modules not available in environment.", error=True)
-        return
-    r1 = dpg.get_value("input_fq_r1")
-    r2 = dpg.get_value("input_fq_r2") or None
-    if not r1 or not Path(r1).exists():
-        app.add_log("[FQ-QC] Select valid FASTQ file(s).", warn=True)
-        return
-    out_dir = dpg.get_value("input_fq_out") or None
-    platform = (dpg.get_value("fq_platform") or "illumina").lower()
+def _run_fastq_qc_samples(app, samples, platform):
+    """QC every sample into <out>/fastq_qc/<sample>/ and write a summary table."""
+    base = dpg.get_value("input_fq_out") or str(Path(samples[0].reads1).parent.parent)
+    out_root = Path(base).expanduser().resolve() / "fastq_qc"
+    out_root.mkdir(parents=True, exist_ok=True)
     use_fastqc = bool(dpg.get_value("fq_use_fastqc"))
-    app.add_log(f"[FQ-QC] Running on platform={platform}...")
-    rep = run_fastq_qc(r1, r2, platform=platform, out_dir=out_dir, use_fastqc_if_available=use_fastqc, logger=app.add_log)
-    _render_qc(rep)
-    app.add_log("[FQ-QC] Done.")
+
+    rows = []
+    for i, sample in enumerate(samples, start=1):
+        app.add_log(f"[FQ-QC] Sample {i}/{len(samples)}: {sample.name}")
+        rep = run_fastq_qc(
+            sample.reads1,
+            sample.reads2,
+            platform=platform,
+            out_dir=str(out_root / sample.name),
+            use_fastqc_if_available=use_fastqc,
+            logger=app.add_log,
+        )
+        rows.append((sample.name, rep.verdict, rep.n_reads, rep.report_txt))
+
+    summary = out_root / "fastq_qc_summary.tsv"
+    with open(summary, "w") as handle:
+        handle.write("sample\tverdict\tn_reads\treport_txt\n")
+        for row in rows:
+            handle.write("\t".join(str(v) for v in row) + "\n")
+
+    flagged = [name for name, verdict, _, _ in rows if str(verdict).upper() not in {"PASS", "OK", "GOOD"}]
+    app.add_log(f"[FQ-QC] {len(rows)} samples done; summary: {summary}")
+    if flagged:
+        app.add_log(f"[FQ-QC] Not marked Pass: {', '.join(flagged)}", warn=True)
+    app._fq_qc_summary = str(summary)
 
 
 def page_alignment(app, parent):
@@ -1047,6 +1198,7 @@ def page_alignment(app, parent):
 
         # Reads section
         with dpg.collapsing_header(label="Reads", parent=parent, default_open=True) as reads_header:
+            _reads_source_block(app, reads_header, "aln")
             _file_input_row(
                 "Reads #1 (R1 or single):",
                 "aln_r1",
@@ -1095,16 +1247,10 @@ def page_alignment(app, parent):
                     "This is mainly useful for debugging and will use extra disk."
                 )
 
-            markdup = dpg.add_checkbox(
-                label="Mark duplicates",
-                default_value=True,
-                tag="aln_markdup",
+            dpg.add_text(
+                "Duplicates are marked in 'Preprocess (samtools)'.",
+                color=(150, 150, 150),
             )
-            with dpg.tooltip(markdup):
-                dpg.add_text(
-                    "Mark PCR/optical duplicates in the BAM file.\n"
-                    "Recommended for most Illumina data; for ONT it is optional."
-                )
 
         # Read Group
         with dpg.collapsing_header(label="Read Group (optional)", parent=parent, default_open=False):
@@ -1191,7 +1337,9 @@ def _on_run_alignment(app):
         platform = (dpg.get_value("aln_platform") or "illumina").lower()
         threads = dpg.get_value("aln_threads") or 8
         save_sam = bool(dpg.get_value("aln_save_sam"))
-        markdup = bool(dpg.get_value("aln_markdup"))
+        # The aligner writes sorted BAMs only; duplicate marking is a
+        # separate step (Preprocess (samtools) page).
+        markdup = False
 
         out_dir_ui = dpg.get_value("input_aln_out") or ""
         if out_dir_ui and not Path(out_dir_ui).exists():
@@ -1220,6 +1368,15 @@ def _on_run_alignment(app):
             app.add_log(
                 "[ALN] Select a valid reference (.fa/.mmi or bowtie2 prefix).",
                 warn=True,
+            )
+            return
+
+        samples = _gui_samples("aln", platform)
+        if samples is not None:
+            sample_out = out_dir_ui or str(Path(samples[0].reads1).parent.parent / "alignment")
+            _run_alignment_samples(
+                app, samples, ref_resolved, platform, threads,
+                save_sam, markdup, sample_out,
             )
             return
 
@@ -1319,6 +1476,43 @@ def _on_run_alignment(app):
     finally:
         dpg.configure_item("aln_spinner", show=False)
         dpg.configure_item("btn_aln_run", enabled=True)
+
+
+def _run_alignment_samples(app, samples, reference, platform, threads,
+                           save_sam, markdup, out_dir):
+    """Align every sample; each BAM gets a read group named after its sample."""
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    aln = Aligner(logger=app.add_log, workspace=app.workspace_dir)
+    long_reads = platform in {"ont", "hifi", "pb"}
+    rg_platform = "ONT" if platform == "ont" else ("PACBIO" if long_reads else "ILLUMINA")
+    bams = []
+
+    for i, sample in enumerate(samples, start=1):
+        app.add_log(f"[ALN] Sample {i}/{len(samples)}: {sample.name}")
+        read_group = {"ID": sample.name, "SM": sample.name, "PL": rg_platform}
+        if long_reads:
+            preset = "map-ont" if platform == "ont" else ("map-hifi" if platform == "hifi" else "map-pb")
+            reads = [sample.reads1] + ([sample.reads2] if sample.reads2 else [])
+            res = aln.minimap2(
+                reference, reads, preset=preset, threads=threads,
+                read_group=read_group, save_sam=save_sam,
+                mark_duplicates=markdup, out_dir=out_dir,
+                out_prefix=f"{sample.name}.minimap2",
+            )
+        else:
+            res = aln.bowtie2(
+                reference, sample.reads1, sample.reads2, threads=threads,
+                read_group=read_group, save_sam=save_sam,
+                mark_duplicates=markdup, out_dir=out_dir,
+                out_prefix=f"{sample.name}.bowtie2",
+            )
+        bams.append(res.bam)
+
+    bam_list = Path(out_dir) / "bams.list"
+    bam_list.write_text("".join(f"{bam}\n" for bam in bams))
+    app._aln_bam_list = str(bam_list)
+    app.add_log(f"[ALN] {len(bams)} samples aligned into {out_dir}")
+    app.add_log(f"[ALN] BAM list for variant calling: {bam_list}")
 
 
 def page_preprocess_samtools(app, parent):
@@ -2640,20 +2834,24 @@ def page_genomic_prediction(app, parent):
                 app.gwas_gp = dpg.add_combo(
                     label="Analysis Algorithms",
                     items=[
-                        "XGBoost (AI)",
-                        "Random Forest (AI)",
+                        "GBLUP (REML)",
                         "Ridge Regression",
                         "GP_LMM",
-                        "val",
+                        "Random Forest (AI)",
+                        "XGBoost (AI)",
                     ],
                     width=240,
-                    default_value="XGBoost (AI)",
+                    default_value="GBLUP (REML)",
                     tag="gp_algorithm_combo",
                 )
                 app._inputs.append(app.gwas_gp)
 
                 with dpg.tooltip(app.gwas_gp):
-                    dpg.add_text("Choose the model used to predict phenotypes from genotypes.")
+                    dpg.add_text(
+                        "Choose the model used to predict phenotypes from genotypes.\n"
+                        "GBLUP (REML) is the standard genomic prediction model: the\n"
+                        "ridge penalty is estimated from the data by REML."
+                    )
 
                 dpg.add_spacer(height=14)
                 gp_btn = dpg.add_button(
