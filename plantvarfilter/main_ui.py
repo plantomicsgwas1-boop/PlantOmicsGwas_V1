@@ -894,8 +894,7 @@ class GWASApp:
         if not dims:
             return
 
-        width,
-        height = dims
+        width, height = dims
 
         if label:
             dpg.add_text(
@@ -3411,6 +3410,41 @@ class GWASApp:
                 max_depth,
             ]
 
+            self._gwas_loci_csv = None
+
+            # Genotype PCs against population structure, merged with any
+            # user covariates (same as the command line).
+            n_pcs = int(
+                dpg.get_value("gwas_n_pcs")
+                if dpg.does_item_exist("gwas_n_pcs")
+                else 0
+            )
+
+            if n_pcs > 0:
+                from plantvarfilter.cli import (
+                    _prepare_pc_covariates,
+                )
+
+                cov_path, pca_info = (
+                    _prepare_pc_covariates(
+                        algorithm,
+                        n_pcs,
+                        bed_path[:-4],
+                        cov_path,
+                        os.path.dirname(
+                            os.path.abspath(
+                                self.gwas_result_name
+                            )
+                        ),
+                        self.add_log,
+                    )
+                )
+
+                self.add_log(
+                    f"[PCA] {pca_info['n_pcs']} PCs added as covariates "
+                    f"(variance explained: {pca_info['variance_explained']})"
+                )
+
             bed = Bed(
                 bed_path,
                 count_A1=False,
@@ -3575,6 +3609,27 @@ class GWASApp:
                         cov,
                         gb_goal,
                         kinship_path,
+                    )
+                )
+
+            elif algorithm == "FarmCPU":
+                from plantvarfilter.farmcpu import (
+                    run_farmcpu_bed,
+                )
+
+                result, plot_data = (
+                    run_farmcpu_bed(
+                        bed_fixed,
+                        pheno,
+                        cov_file=cov_path,
+                        out_csv=self.gwas_result_name,
+                        chrom_mapping=chrom_mapping,
+                        log=self.add_log,
+                        max_iterations=int(
+                            dpg.get_value(
+                                "gwas_farmcpu_iter"
+                            )
+                        ),
                     )
                 )
 
@@ -3756,6 +3811,15 @@ class GWASApp:
                 )
 
             self._build_top_snps_file()
+
+            if (
+                dpg.does_item_exist("gwas_peaks_enable")
+                and bool(dpg.get_value("gwas_peaks_enable"))
+            ):
+                self._find_gwas_loci(
+                    result,
+                    bed_path,
+                )
 
             annotate = (
                 bool(
@@ -4284,6 +4348,56 @@ class GWASApp:
                 warn=True,
             )
 
+    def _find_gwas_loci(self, result, bed_path):
+        """Clump GWAS results into loci and map them to genes."""
+        if "PValue" not in result.columns:
+            self.add_log(
+                "[Loci] Skipped: this method reports marker scores, not p-values.",
+                warn=True,
+            )
+            return
+
+        from plantvarfilter.peaks import find_peaks
+
+        p1_text = str(dpg.get_value("gwas_clump_p1") or "").strip()
+
+        try:
+            p1 = float(p1_text) if p1_text else None
+        except ValueError:
+            self.add_log(
+                f"[Loci] Lead p-value '{p1_text}' is not a number; "
+                "using the Bonferroni threshold.",
+                warn=True,
+            )
+            p1 = None
+
+        gtf_path = self._get_appdata_path_safe(self.gtf_app_data)
+
+        if not gtf_path:
+            self.add_log(
+                "[Loci] No GTF/GFF selected: loci are found but not mapped to genes.",
+                warn=True,
+            )
+
+        info = find_peaks(
+            result,
+            os.path.join(
+                os.path.dirname(os.path.abspath(self.gwas_result_name)),
+                "gwas",
+            ),
+            bed_prefix=bed_path[:-4],
+            gtf=gtf_path or None,
+            p1=p1,
+            p2=float(dpg.get_value("gwas_clump_p2")),
+            r2=float(dpg.get_value("gwas_clump_r2")),
+            window_kb=float(dpg.get_value("gwas_clump_kb")),
+            flank_kb=float(dpg.get_value("gwas_flank_kb")),
+            log=self.add_log,
+        )
+
+        self._gwas_loci_csv = info["loci_csv"]
+        self.add_log(f"[Loci] {info['n_loci']} loci written to {info['loci_csv']}")
+
     def show_results_window(
         self,
         df,
@@ -4366,6 +4480,15 @@ class GWASApp:
                 self.gwas_top_snps_name,
                 "Top SNPs",
                 100,
+            )
+
+        loci_csv = getattr(self, "_gwas_loci_csv", None)
+
+        if loci_csv and os.path.exists(loci_csv):
+            self.results_add_csv(
+                loci_csv,
+                "Loci and candidate genes",
+                200,
             )
 
     # ------------------------------------------------------------------

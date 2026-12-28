@@ -928,8 +928,20 @@ class GWAS:
 
     @staticmethod
     def _chromosome_plot_codes(values: pd.Series) -> pd.Series:
+        """Integer plot codes in natural chromosome order (1, 2, ..., 10, then names)."""
         labels = list(dict.fromkeys(values.astype(str).tolist()))
-        mapping = {label: i + 1 for i, label in enumerate(labels)}
+
+        def natural(label):
+            try:
+                return (0, float(label), "")
+            except ValueError:
+                digits = re.sub(r"^\D*", "", label)
+                try:
+                    return (1, float(digits), label)
+                except ValueError:
+                    return (2, 0.0, label)
+
+        mapping = {label: i + 1 for i, label in enumerate(sorted(labels, key=natural))}
         return values.astype(str).map(mapping).astype(int)
 
     def plot_gwas(self, df, limit, algorithm, manhatten_plot_name, qq_plot_name, chrom_mapping,
@@ -966,6 +978,10 @@ class GWAS:
         plot_df = plot_df.dropna(subset=["ChrPos"])
         plot_df["ChrCode"] = self._chromosome_plot_codes(plot_df["Chr"])
         plot_df["ChrPos"] = plot_df["ChrPos"].astype(int)
+        # geneview lays chromosomes out in row order and offsets each one by
+        # the position of its last row, so rows must be in genome order (the
+        # association results are sorted by p-value).
+        plot_df = plot_df.sort_values(["ChrCode", "ChrPos"], kind="stable")
         title = f"Manhattan Plot ({str(algorithm).replace(' (AI)', '')})"
         if title_suffix:
             title += f" — {title_suffix}"
