@@ -56,7 +56,7 @@ def project(tmp_path_factory):
 
 
 def _job(project, tmp_path, **kw):
-    from plantvarfilter.ui.ui_pages import run_pangwas_job
+    from plantvarfilter.pangenome_module.pangwas_job import run_pangwas_job
 
     args = dict(vcf_path=str(project / "cohort.vcf"),
                 orthogroups_path=str(project / "Orthogroups.GeneCount.tsv"),
