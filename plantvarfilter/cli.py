@@ -755,8 +755,10 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
                         "(default): standardised-genotype kinship with "
                         "leave-one-chromosome-out. 'vanraden': VanRaden (2008) "
                         "method 1 GRM, one genome-wide matrix.")
-    p.add_argument("--gb-goal", type=int, default=0,
-                   help="FaST-LMM RAM target in GB (0 = auto).")
+    p.add_argument("--gb-goal", type=float, default=0,
+                   help="RAM target in GB for reading genotypes in blocks "
+                        "(FaST-LMM, linear regression). 0 = default: FaST-LMM "
+                        "chooses itself, linear regression uses 0.1.")
 
     # ML options (RF/XGBoost/Ridge)
     p.add_argument("--test-size",   type=float, default=0.3)

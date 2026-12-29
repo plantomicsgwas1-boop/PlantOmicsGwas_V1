@@ -25,6 +25,10 @@ plt.switch_backend("Agg")
 LogFn = Optional[Callable[..., None]]
 
 
+# Memory goal (GB) for the blocks of genotypes read by linear regression.
+LINREG_GB_GOAL = 0.1
+
+
 class GWASError(RuntimeError):
     """Raised when a GWAS operation cannot be completed safely."""
 
@@ -526,8 +530,12 @@ class GWAS:
         elif algorithm == "Linear regression":
             if kinship_path:
                 _emit(add_log, "[Linear] kinship_path ignored: ordinary linear regression has no kinship random effect.", warn=True)
+            # Read the genotypes in blocks: without a goal, fastlmm loads the whole
+            # matrix as float64 (about 8 GB for 1,000 samples x 360,000 SNPs).
+            # Blocks of ~0.1 GB give identical p-values at the same speed.
             df = single_snp_linreg(test_snps=bed_fixed, pheno=pheno, output_file_name=gwas_result_name,
-                                   covar=cov_file if cov_file else None, GB_goal=gb_goal)
+                                   covar=cov_file if cov_file else None,
+                                   GB_goal=gb_goal if gb_goal else LINREG_GB_GOAL)
         else:
             raise ValueError(f"Unknown algorithm: {algorithm}")
 
