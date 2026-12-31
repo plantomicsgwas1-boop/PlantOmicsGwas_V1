@@ -262,6 +262,10 @@ class GWASStep(PipelineStep):
                 ]
             )
 
+        kinship_method = (context.config.get("gwas") or {}).get("kinship_method")
+        if kinship_method and method == "FaST-LMM":
+            cmd.extend(["--kinship-method", str(kinship_method)])
+
         self.result.command = cmd
 
         _run_command(cmd)

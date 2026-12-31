@@ -54,9 +54,14 @@ from plantvarfilter.pangenome_module.pav_matrix_builder import (
     OrthogroupPAVBuilder,
 )
 
-from plantvarfilter.pangenome_module.vcf_pav_builder import VariantPAVBuilder
+from plantvarfilter.pangenome_module.vcf_pav_builder import (
+    DEFAULT_MIN_DP,
+    DEFAULT_MIN_GQ,
+    VariantPAVBuilder,
+)
 
 from plantvarfilter.pangenome_module.pangwas_pipeline import (
+    DEFAULT_MIN_COUNT,
     load_covariates,
     load_phenotype,
     pangwas_joint,
@@ -1950,9 +1955,13 @@ class VCFPAVStep(PipelineStep):
             max_variants=max_variants,
             encoding=encoding,
             sv_min_length=sv_min_length,
+            min_dp=pangenome_cfg.get("variant_min_dp", DEFAULT_MIN_DP),
+            min_gq=pangenome_cfg.get("variant_min_gq", DEFAULT_MIN_GQ),
         )
 
         df, annotation = builder.build()
+        # genotypes failing DP/GQ that were treated as missing (provenance)
+        self.add_output("variant_pav_masked_genotypes", int(builder.masked_genotypes_))
 
         df = _validate_pav_dataframe(
             df,
@@ -2494,8 +2503,8 @@ class PanGWASStep(PipelineStep):
             loco=extra.get("loco"),
             sites=_load_site_mapping(annotation_path) if site_tests and method != "logistic" else None,
             max_missingness=float(extra.get("max_marker_missingness", 0.20)),
-            min_presence_count=int(extra.get("min_presence_count", 2)),
-            min_absence_count=int(extra.get("min_absence_count", 2)),
+            min_presence_count=int(extra.get("min_presence_count", DEFAULT_MIN_COUNT)),
+            min_absence_count=int(extra.get("min_absence_count", DEFAULT_MIN_COUNT)),
             alpha=float(extra.get("alpha", 0.05)),
             missing=extra.get("lmm_missing", "mean_impute"),
         )

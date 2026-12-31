@@ -47,6 +47,15 @@ PANGWAS_ALGORITHMS: Dict[str, Dict[str, Dict[str, str]]] = {
 }
 
 
+# Minimum number of samples that carry (and that lack) a marker for it to be
+# tested or used in the kinship. Markers seen in only two or three samples give
+# unstable tests and spurious hits, so five is the default.
+DEFAULT_MIN_COUNT = 5
+
+# PLINK convention for a missing phenotype.
+PLINK_MISSING_PHENOTYPE = -9
+
+
 class PanGWASError(RuntimeError):
     """Raised when a panGWAS analysis cannot be performed reliably."""
 
@@ -101,6 +110,7 @@ def load_phenotype(pheno_path: str, trait: str) -> pd.Series:
     _validate_unique_ids(pd.Index(sid), "phenotype file")
 
     y = pd.to_numeric(df[trait], errors="coerce")
+    y = y.mask(y == PLINK_MISSING_PHENOTYPE)  # -9 means missing, as in PLINK
     result = pd.Series(y.values, index=pd.Index(sid.values, name="Sample"), name=trait)
     return result.dropna()
 
@@ -349,8 +359,8 @@ def pangwas_ttest(
     pav: pd.DataFrame,
     y: pd.Series,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
 ) -> pd.DataFrame:
     X, yy, _, _ = _align_inputs(pav, y)
@@ -397,8 +407,8 @@ def pangwas_wilcoxon(
     pav: pd.DataFrame,
     y: pd.Series,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
 ) -> pd.DataFrame:
     X, yy, _, _ = _align_inputs(pav, y)
@@ -446,8 +456,8 @@ def pangwas_fisher_exact(
     y: pd.Series,
     case_value: Any = None,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
 ) -> pd.DataFrame:
     X, yy_raw, _, _ = _align_inputs(pav, y)
@@ -500,8 +510,8 @@ def pangwas_glm_ols(
     y: pd.Series,
     covariates: Optional[pd.DataFrame] = None,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
     sites: Union[None, bool, str, Mapping[str, str]] = None,
 ) -> pd.DataFrame:
@@ -720,8 +730,8 @@ def pangwas_glm_logistic(
     covariates: Optional[pd.DataFrame] = None,
     case_value: Any = None,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
     max_iter: int = 100,
     tolerance: float = 1e-8,
@@ -841,8 +851,8 @@ def pangwas_glm_logistic(
 def compute_kinship_from_pav(
     pav: pd.DataFrame,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
 ) -> pd.DataFrame:
     if not isinstance(pav, pd.DataFrame) or pav.empty:
         raise ValueError("A non-empty PAV DataFrame is required to compute kinship.")
@@ -1339,8 +1349,8 @@ def pangwas_lmm_emmax(
     covariates: Optional[pd.DataFrame] = None,
     kinship: Optional[Union[pd.DataFrame, np.ndarray]] = None,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
     log_delta_bounds: Tuple[float, float] = (-12.0, 12.0),
     log: LogFn = None,
@@ -1583,8 +1593,8 @@ def pangwas_joint(
     marker_chromosomes: Optional[Mapping[str, str]] = None,
     sites: Union[None, bool, str, Mapping[str, str]] = None,
     max_missingness: float = 0.20,
-    min_presence_count: int = 2,
-    min_absence_count: int = 2,
+    min_presence_count: int = DEFAULT_MIN_COUNT,
+    min_absence_count: int = DEFAULT_MIN_COUNT,
     alpha: float = 0.05,
     missing: str = "mean_impute",
     log: LogFn = None,
@@ -1788,8 +1798,8 @@ def run_pangwas(
     extra = dict(extra or {})
 
     max_missingness = float(extra.get("max_marker_missingness", 0.20))
-    min_presence_count = int(extra.get("min_presence_count", 2))
-    min_absence_count = int(extra.get("min_absence_count", 2))
+    min_presence_count = int(extra.get("min_presence_count", DEFAULT_MIN_COUNT))
+    min_absence_count = int(extra.get("min_absence_count", DEFAULT_MIN_COUNT))
     alpha = float(extra.get("alpha", 0.05))
     case_value = extra.get("case_value", None)
     log = extra.get("log", None)
