@@ -1,0 +1,89 @@
+site_name: PlantOmicsGWAS
+site_description: >-
+  From raw reads to association loci, candidate genes and genomic prediction
+  for plant populations, on Linux workstations and HPC clusters.
+site_url: https://plantomicsgwas1-boop.github.io/PlantOmicsGwas_V1/
+repo_url: https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1
+repo_name: PlantOmicsGwas_V1
+edit_uri: edit/master/docs/
+copyright: PlantOmicsGWAS is free software under the GNU GPL v3.0 or later.
+
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue
+      accent: blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  icon:
+    repo: fontawesome/brands/github
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.arithmatex:
+      generic: true
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation: installation.md
+      - Quick start: quickstart.md
+  - User guide:
+      - Reads to VCF: guide/reads-to-vcf.md
+      - VCF quality control: guide/vcf-qc.md
+      - Association (GWAS): guide/gwas.md
+      - Loci and candidate genes: guide/loci-genes.md
+      - Genomic prediction: guide/prediction.md
+      - Pangenome association: guide/pangenome.md
+      - Graphical interface: guide/gui.md
+      - HPC and the Compute Engine: guide/hpc.md
+  - Reference:
+      - Command line: reference/cli.md
+      - YAML configuration: reference/config.md
+      - Output files: reference/outputs.md
+  - Benchmark: benchmark.md
+  - Troubleshooting: troubleshooting.md
+  - Citation: citation.md
