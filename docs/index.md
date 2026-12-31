@@ -1,65 +1,141 @@
-# PlantOmicsGWAS
+---
+hide:
+  - navigation
+  - toc
+---
 
-**From raw reads to association loci, candidate genes and genomic prediction for plant populations, on Linux workstations and HPC clusters.**
+<div class="pog-hero">
+  <canvas class="pog-manhattan" aria-hidden="true"></canvas>
+  <div class="pog-hero__inner">
+    <div class="pog-hero__text">
+      <span class="pog-badge">Open source · Linux &amp; HPC · v1.3</span>
+      <h1>PlantOmicsGWAS</h1>
+      <p class="pog-tagline">From raw reads to associated loci, candidate genes and genomic prediction for plant populations, in one reproducible tool.</p>
+      <div class="pog-actions">
+        <a class="md-button md-button--primary" href="installation/">Get started →</a>
+        <a class="md-button" href="quickstart/">Quick start</a>
+        <a class="md-button" href="https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1">GitHub</a>
+      </div>
+      <div class="pog-install">
+        <code>pip install plantomicsgwas</code>
+        <button class="pog-copy" data-copy="pip install plantomicsgwas" title="Copy">Copy</button>
+      </div>
+    </div>
+    <div class="pog-terminal" aria-label="Example run">
+      <div class="pog-terminal__bar"><span></span><span></span><span></span><em>Example · Arabidopsis flowering time</em></div>
+      <pre class="pog-terminal__body"></pre>
+    </div>
+  </div>
+</div>
 
-PlantOmicsGWAS runs a complete plant GWAS study with one tool. Every step writes ordinary intermediate files (BAM, VCF, PLINK, CSV, JSON and plots), so a study can start at any step, and any step can be replaced by an external tool.
+<div class="pog-stats">
+  <div class="pog-stat"><b data-count="1.5" data-decimals="1">0</b><span>min</span><p>mixed-model GWAS of 1,003 accessions × 359,607 SNPs on a laptop</p></div>
+  <div class="pog-stat"><b data-count="0.99999" data-decimals="5" data-prefix="r = ">0</b><p>agreement with GEMMA, TASSEL and rMVP p-values</p></div>
+  <div class="pog-stat"><b data-count="0.81" data-decimals="2" data-prefix="r = ">0</b><p>genomic prediction accuracy (GBLUP, flowering time)</p></div>
+  <div class="pog-stat"><b data-count="6" data-decimals="0">0</b><p>tools compared in the open <a href="benchmark/">benchmark</a></p></div>
+</div>
 
-```mermaid
-flowchart LR
-    R[FASTQ reads] --> B
-    R --> V
-    subgraph A ["A · Linear-reference route"]
-        REF[Reference genome] --> B[QC and alignment]
-        B --> C[Joint variant calling]
-        C --> D[VCF filtering]
-        D --> E[SNP genotypes,<br>PCs and kinship]
-    end
-    subgraph P ["B · Pangenome route"]
-        AS[Genome assemblies] --> GR[Pangenome graph<br>minigraph]
-        GR --> V[Graph genotyping<br>vg]
-        V --> GV[Graph-derived VCF<br>SNPs · indels · SVs]
-        GV --> AL[Allele-level coding]
-        OG[OrthoFinder<br>orthogroups] --> PAV[Gene presence/absence]
-    end
-    E --> F[GWAS]
-    E --> G[Genomic prediction]
-    E -- kinship and PCs --> J
-    AL --> J[Joint model<br>SNP + indel + SV + PAV]
-    PAV --> J
-    F --> H[Loci and candidate genes]
-    J --> H
-```
+## Explore the workflow
 
-**Why a pangenome route?** A single reference genome misses the structural variants (insertions, deletions, presence/absence of genes) that differ between accessions, and SNP pipelines split multi-allelic loci into unrelated biallelic records. The pangenome route keeps every allele of a site as its own marker, tests all alleles of a site together, and analyses SNPs, indels, SVs and gene presence/absence in one mixed model with the same samples, covariates and kinship. Graph construction and genotyping are done by minigraph and vg, which PlantOmicsGWAS runs for you; the analysis can also start from a graph-derived VCF made elsewhere. Details: [Pangenome association](guide/pangenome.md).
+<p class="pog-lead">Click a step to see what it does and how to run it.</p>
 
-## What it does
+<div class="pog-explorer">
+  <div class="pog-steps" role="tablist"></div>
+  <div class="pog-panel" role="tabpanel"></div>
+</div>
 
-| Stage | Methods | Guide |
-|---|---|---|
-| Reads to VCF | reference indexing, FastQC, Bowtie 2 or minimap2, samtools, joint calling with bcftools | [Reads to VCF](guide/reads-to-vcf.md) |
-| VCF quality control | site and genotype-level filters, quality score, conversion to PLINK | [VCF quality control](guide/vcf-qc.md) |
-| Association | linear regression, FaST-LMM (VanRaden or LOCO kinship), FarmCPU, PLINK 2 GLM, SAIGE, Firth regression | [Association](guide/gwas.md) |
-| Loci and genes | LD clumping, candidate genes from GTF/GFF, Manhattan and QQ plots | [Loci and candidate genes](guide/loci-genes.md) |
-| Genomic prediction | GBLUP with REML, ridge regression, Random Forest, XGBoost; cross-validation | [Genomic prediction](guide/prediction.md) |
-| Pangenome | allele-level coding, joint site tests, gene PAV, joint SNP + indel + SV + PAV model | [Pangenome association](guide/pangenome.md) |
+## Where do you start?
+
+<p class="pog-lead">Choose what you have. Your path appears below.</p>
+
+<div class="pog-start">
+  <div class="pog-start__choices"></div>
+  <div class="pog-start__path"></div>
+</div>
+
+## What you can do
+
+<div class="grid cards" markdown>
+
+-   :material-dna:{ .lg .middle } **Reads to VCF**
+
+    ---
+
+    Align reads, call variants in all samples together and get one clean VCF.
+
+    [:octicons-arrow-right-24: Reads to VCF](guide/reads-to-vcf.md)
+
+-   :material-filter-check:{ .lg .middle } **Quality control**
+
+    ---
+
+    See how good your VCF is, filter weak sites and genotypes, convert to PLINK.
+
+    [:octicons-arrow-right-24: VCF quality control](guide/vcf-qc.md)
+
+-   :material-chart-scatter-plot:{ .lg .middle } **GWAS**
+
+    ---
+
+    Mixed models (FaST-LMM, VanRaden kinship), FarmCPU and GLM, with Manhattan and QQ plots.
+
+    [:octicons-arrow-right-24: Association](guide/gwas.md)
+
+-   :material-map-marker-radius:{ .lg .middle } **Loci and genes**
+
+    ---
+
+    Group significant markers into loci and list the candidate genes in each.
+
+    [:octicons-arrow-right-24: Loci and candidate genes](guide/loci-genes.md)
+
+-   :material-sprout:{ .lg .middle } **Genomic prediction**
+
+    ---
+
+    Predict breeding values with GBLUP and machine learning, with cross-validated accuracy.
+
+    [:octicons-arrow-right-24: Genomic prediction](guide/prediction.md)
+
+-   :material-graph:{ .lg .middle } **Pangenome association**
+
+    ---
+
+    Test SNPs, indels, structural variants and gene presence/absence in one model.
+
+    [:octicons-arrow-right-24: Pangenome association](guide/pangenome.md)
+
+</div>
 
 ## Three ways to run it
 
-All three use the same analysis engine and give the same results.
+<div class="grid cards" markdown>
 
-| Entry point | Command | Best for |
-|---|---|---|
-| Command line | `plantomicsgwas <subcommand>` | single steps, scripts, existing PLINK or VCF data |
-| Graphical interface | `plantomicsgwas-gui` | interactive work on a Linux workstation |
-| Compute Engine | `plantomicsgwas-compute run` / `submit` | complete workflows from one YAML file, locally or on SLURM, PBS and LSF |
+-   :material-console:{ .lg .middle } **Command line**
 
-## Platform
+    ---
 
-PlantOmicsGWAS targets **Linux workstations and HPC clusters** (Python 3.10–3.12). External programs (samtools, bcftools, Bowtie 2, minimap2, FastQC, PLINK 1.9 and 2, vg, minigraph) are installed in one conda environment; Docker and Apptainer images are also provided. Windows and macOS are not supported.
+    One command per step. For single analyses and existing VCF or PLINK data.
 
-## Where to start
+    [:octicons-arrow-right-24: Command reference](reference/cli.md)
 
-- New user: [Installation](installation.md), then the [Quick start](quickstart.md).
-- You already have a VCF or PLINK files: [VCF quality control](guide/vcf-qc.md) or [Association](guide/gwas.md).
-- You work on a cluster: [HPC and the Compute Engine](guide/hpc.md).
-- You want to compare with other tools: [Benchmark](benchmark.md).
+-   :material-mouse:{ .lg .middle } **Graphical interface**
+
+    ---
+
+    Forms and buttons instead of commands, on a Linux desktop.
+
+    [:octicons-arrow-right-24: Graphical interface](guide/gui.md)
+
+-   :material-server-network:{ .lg .middle } **Whole study from one file**
+
+    ---
+
+    Describe the study once; run it locally or on a cluster (SLURM, PBS, LSF).
+
+    [:octicons-arrow-right-24: HPC and Compute Engine](guide/hpc.md)
+
+</div>
+
+All three give the same results. PlantOmicsGWAS runs on **Linux** workstations,
+servers and clusters (on Windows, inside WSL2).
