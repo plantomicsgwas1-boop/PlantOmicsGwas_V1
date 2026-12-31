@@ -98,7 +98,7 @@ plantomicsgwas-setup-env = "plantvarfilter.setup_env:main"
 
 [project.urls]
 Homepage = "https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1"
-Documentation = "https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/wiki"
+Documentation = "https://plantomicsgwas1-boop.github.io/PlantOmicsGwas_V1/"
 Repository = "https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1"
 "Source Code" = "https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1.git"
 "Issue Tracker" = "https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/issues"
