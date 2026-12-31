@@ -28,6 +28,14 @@ are how the authors can keep the software maintained.
 Please also state the **version** you used (for example "PlantOmicsGWAS
 1.3.0"); `pip show plantomicsgwas` prints it.
 
+## Archived software and data
+
+| | DOI |
+|---|---|
+| PlantOmicsGWAS software, all releases | <https://doi.org/10.5281/zenodo.25842067> |
+| Benchmark data and results (version 1.3.0) | <https://doi.org/10.5281/zenodo.25842808> |
+| Grape (*Vitis*) dataset used in the pangenome case study | <https://doi.org/10.6084/m9.figshare.32599641> |
+
 ## Tools that PlantOmicsGWAS runs for you
 
 PlantOmicsGWAS builds on the work of other developers. Please also cite the

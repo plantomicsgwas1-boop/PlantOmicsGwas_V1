@@ -127,6 +127,18 @@ recommends always repeating an analysis without divergent accessions.
 
 The whole analysis of 122,547 alleles took about 25 minutes on the same laptop.
 
+## Download the data
+
+The inputs and results of this benchmark are archived on Zenodo:
+<https://doi.org/10.5281/zenodo.25842808> (one 169 MB archive). It contains
+the genotype panels, phenotypes and principal components given to every tool,
+the result of every tool for every marker with its run time and memory, the 60
+simulated traits with their causal loci, the prediction results and the grape
+results. A `README.md` inside the archive explains every file.
+
+The grape genotypes and phenotypes are on Figshare:
+<https://doi.org/10.6084/m9.figshare.32599641>.
+
 ## Repeat the benchmark
 
 Every step is a script in the repository's `benchmark/` folder, with the exact
@@ -141,3 +153,4 @@ commands, tool versions and random seeds:
 | `11_figures.py` | Figures |
 | `12_vitis.py`, `13_vitis_figure.py` | Grapevine case study |
 | `run_timed.py`, `summarize_gwas.py` | Time and memory measurement; summary of results |
+| `14_collect_data.sh` | Collect inputs and results into one folder for archiving |
