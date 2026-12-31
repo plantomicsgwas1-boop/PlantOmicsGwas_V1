@@ -20,7 +20,7 @@ The same files as for [GWAS](gwas.md):
 | File | What it is |
 |---|---|
 | Genotypes | The PLINK files from [VCF quality control](vcf-qc.md), e.g. `plink/cohort` |
-| Phenotypes | One trait per file, same layout as for GWAS. Lines without a measurement get `NA`. |
+| Phenotypes | One trait per file, same layout as for GWAS. Lines without a measurement get `NA`, `-9` or an empty cell. |
 
 ## Run it
 

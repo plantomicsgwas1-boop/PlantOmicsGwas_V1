@@ -117,10 +117,10 @@ When you run a single `plantomicsgwas` command, files go where you point
 | `vcf-prep` | `<out>.vcf.gz` |
 | `vcf-qc` | Report on screen, and in the files named by `--out-text` / `--out-json` |
 | `vcf2bed` | `<out>.bed`, `<out>.bim`, `<out>.fam` |
-| `gwas` | `gwas_results.csv`, `manhatten_plot.png`, `qq_plot.png`; with `--peaks` or `--gtf` also `gwas_loci.csv` and `gwas_locus_genes.csv` |
+| `gwas` | `gwas_results.csv`, `manhatten_plot.png`, `qq_plot.png`, `phenotype_used.tsv` (the phenotype table as used); with `--peaks` or `--gtf` also `gwas_loci.csv` and `gwas_locus_genes.csv` |
 | `peaks` | `<out>_loci.csv`, `<out>_locus_genes.csv` |
 | `annotate` | `<results>_annotated.csv` |
-| `predict` | `gp_predictions.csv`, `gp_predictions_metrics.csv`, `gp_predictions_final_predictions.csv`, plots |
+| `predict` | `gp_predictions.csv`, `phenotype_used.tsv`, `gp_predictions_metrics.csv`, `gp_predictions_final_predictions.csv`, plots |
 | `kinship` | `<out>.npy` and `<out>.iid.tsv` |
 
 At the end of each command, a short summary is printed with the paths of the files it wrote.

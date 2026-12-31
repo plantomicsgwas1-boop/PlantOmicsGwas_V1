@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import time
 from bisect import bisect_left
 from pathlib import Path
@@ -40,6 +41,88 @@ def normalize_kinship_method(method: Optional[str]) -> str:
     if m not in KINSHIP_METHODS:
         raise ValueError(f"Unknown kinship method {method!r}; use 'vanraden' or 'loco'.")
     return "loco" if m == "fastlmm" else m
+
+
+
+# ----------------------------------------------------------------------
+# Phenotype tables
+# ----------------------------------------------------------------------
+
+#: PLINK code for a missing phenotype value.
+PLINK_MISSING_PHENOTYPE = -9
+_MISSING_TOKENS = {"", "na", "nan", "n/a", "null", "none", "."}
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def read_phenotype_table(path: str) -> pd.DataFrame:
+    """Read a phenotype table as text columns.
+
+    Accepts tab-, comma- or space-separated text with or without a header
+    row (a PLINK file has none), or an Excel file with a header row. Missing
+    values may be written as an empty cell, NA, nan or -9; they are
+    converted later when the trait columns are made numeric.
+    """
+    ext = Path(path).suffix.lower()
+    if ext in (".xlsx", ".xls"):
+        df = pd.read_excel(path, dtype=str, keep_default_na=False)
+        if df.empty:
+            raise ValueError(f"Input table is empty: {path}")
+        return df
+
+    try:
+        raw = pd.read_csv(path, sep=None, engine="python", comment="#",
+                          header=None, dtype=str, keep_default_na=False)
+    except Exception:
+        raw = pd.read_csv(path, sep=r"\s+", engine="python", comment="#",
+                          header=None, dtype=str, keep_default_na=False)
+    if raw.empty:
+        raise ValueError(f"Input table is empty: {path}")
+    raw = raw.apply(lambda c: c.str.strip())
+
+    first = raw.iloc[0].tolist()
+    last = first[-1]
+    has_header = not (_is_number(last) or last.lower() in _MISSING_TOKENS)
+    if has_header:
+        df = raw.iloc[1:].reset_index(drop=True)
+        df.columns = [str(c) for c in first]
+    else:
+        df = raw.copy()
+        if df.shape[1] == 2:
+            df.columns = ["IID", "phenotype"]
+        else:
+            df.columns = ["FID", "IID"] + [
+                "phenotype" if df.shape[1] == 3 else f"phenotype{k + 1}"
+                for k in range(df.shape[1] - 2)
+            ]
+    if df.empty:
+        raise ValueError(f"Phenotype table has no data rows: {path}")
+    return df
+
+
+def clean_phenotype_file(path: str, out_path: Optional[str] = None) -> str:
+    """Write a clean copy of a phenotype table and return its path.
+
+    The copy has a header (FID, IID, trait columns), is tab-separated, and
+    writes every missing value (empty cell, NA, nan or -9) as nan, which all
+    engines read as missing (pysnptools, pandas, PLINK 2). Without out_path
+    the copy goes to a temporary file.
+    """
+    table = GWAS._normalize_pheno_table(path)
+    if out_path is None:
+        handle, out_path = tempfile.mkstemp(suffix=".pheno.tsv")
+        os.close(handle)
+    else:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out_path, sep="\t", index=False, na_rep="nan",
+                 float_format="%.10g")
+    return str(out_path)
 
 
 class GWASError(RuntimeError):
@@ -403,7 +486,7 @@ class GWAS:
 
     @staticmethod
     def _normalize_pheno_table(path: str) -> pd.DataFrame:
-        df = GWAS._read_table_auto(path).copy()
+        df = read_phenotype_table(path)
         upper = {str(c).strip().upper(): c for c in df.columns}
         if "FID" in upper and "IID" in upper:
             fid_col, iid_col = upper["FID"], upper["IID"]
@@ -423,7 +506,9 @@ class GWAS:
         out["IID"] = df[iid_col].astype(str).str.strip()
         out["FID"] = df[fid_col].astype(str).str.strip() if fid_col is not None else out["IID"]
         for col in traits:
-            out[str(col)] = pd.to_numeric(df[col], errors="coerce")
+            values = pd.to_numeric(df[col], errors="coerce")
+            # -9 is the PLINK code for a missing phenotype.
+            out[str(col)] = values.mask(values == PLINK_MISSING_PHENOTYPE)
         if (out["IID"] == "").any() or (out["FID"] == "").any():
             raise ValueError("Empty FID/IID detected in phenotype file.")
         if out[["FID", "IID"]].duplicated().any():

@@ -111,6 +111,16 @@ def _build_chrom_mapping(bed_prefix: str):
     return HELPERS().replace_with_integers(f"{bed_prefix}.bim")
 
 
+def _clean_pheno(pheno_path: str, out_dir: str) -> str:
+    """Clean copy of the phenotype table in the output folder (phenotype_used.tsv).
+
+    Empty cells, NA, nan and -9 become missing for every method.
+    """
+    from plantvarfilter.gwas_pipeline import clean_phenotype_file
+    return clean_phenotype_file(
+        _abspath(pheno_path), os.path.join(out_dir or os.getcwd(), "phenotype_used.tsv"))
+
+
 def _load_bed_pheno(bed_prefix: str, pheno_path: str):
     """Open BED + Pheno via pysnptools, apply filter_out_missing.
 
@@ -564,6 +574,7 @@ def cmd_gwas(args: argparse.Namespace) -> int:
     out_csv    = os.path.join(out_dir, "gwas_results.csv")
     manh_png   = os.path.join(out_dir, "manhatten_plot.png")
     qq_png     = os.path.join(out_dir, "qq_plot.png")
+    args.pheno = _clean_pheno(args.pheno, out_dir)
 
     algo = args.algo
     df_result = None
@@ -805,6 +816,7 @@ def cmd_batch_gwas(args: argparse.Namespace) -> int:
     log = make_logger(args)
     bed_prefix = _bed_prefix(_abspath(args.bed))
     out_dir = _ensure_dir(args.out)
+    args.pheno = _clean_pheno(args.pheno, out_dir)
 
     cov_path, _ = _prepare_pc_covariates(
         args.algo, args.pcs, bed_prefix, args.cov, out_dir, log)
@@ -1036,6 +1048,7 @@ def cmd_predict(args: argparse.Namespace) -> int:
     bed_path   = f"{bed_prefix}.bed"
     out_dir    = _ensure_dir(args.out) or os.getcwd()
     out_csv    = os.path.join(out_dir, args.out_name or "gp_predictions.csv")
+    args.pheno = _clean_pheno(args.pheno, out_dir)
 
     _, _, bed_fixed, pheno, chrom_mapping = _load_bed_pheno(
         bed_prefix, _abspath(args.pheno))
