@@ -28,6 +28,19 @@ LogFn = Optional[Callable[..., None]]
 # Memory goal (GB) for the blocks of genotypes read by linear regression.
 LINREG_GB_GOAL = 0.1
 
+# FaST-LMM kinship when no matrix is supplied: "vanraden" (one genome-wide
+# VanRaden 2008 matrix, default) or "loco" (FaST-LMM's standardised-genotype
+# kinship with leave-one-chromosome-out; "fastlmm" is accepted as an alias).
+DEFAULT_KINSHIP_METHOD = "vanraden"
+KINSHIP_METHODS = ("vanraden", "loco", "fastlmm")
+
+
+def normalize_kinship_method(method: Optional[str]) -> str:
+    m = (method or DEFAULT_KINSHIP_METHOD).strip().lower()
+    if m not in KINSHIP_METHODS:
+        raise ValueError(f"Unknown kinship method {method!r}; use 'vanraden' or 'loco'.")
+    return "loco" if m == "fastlmm" else m
+
 
 class GWASError(RuntimeError):
     """Raised when a GWAS operation cannot be completed safely."""
@@ -507,13 +520,29 @@ class GWAS:
         return K[np.ix_(idx, idx)]
 
     def run_gwas_lmm(self, bed_fixed, pheno, chrom_mapping, add_log, gwas_result_name,
-                     algorithm, bed_file, cov_file, gb_goal, kinship_path: Optional[str] = None):
+                     algorithm, bed_file, cov_file, gb_goal, kinship_path: Optional[str] = None,
+                     kinship_method: str = DEFAULT_KINSHIP_METHOD):
         from fastlmm.association import single_snp, single_snp_linreg
         start = time.time()
         gb_goal = None if gb_goal == 0 else gb_goal
 
         if algorithm == "FaST-LMM":
             kwargs: Dict[str, Any] = {}
+            method = normalize_kinship_method(kinship_method)
+            if not kinship_path and method == "vanraden":
+                # Default: one genome-wide VanRaden matrix. In the benchmark it matched
+                # GEMMA, rMVP and GAPIT and kept false positives at the nominal level,
+                # whereas leave-one-chromosome-out kinship tripled them.
+                from plantvarfilter.population_structure import vanraden_grm
+                kinship_path = os.path.join(os.path.dirname(os.path.abspath(gwas_result_name)),
+                                            "kinship_vanraden.npy")
+                prefix = bed_file[:-4] if str(bed_file).endswith(".bed") else str(bed_file)
+                _emit(add_log, "[LMM] Computing VanRaden kinship (genome-wide).")
+                vanraden_grm(prefix, kinship_path, chrom_mapping=chrom_mapping,
+                             log=lambda msg: _emit(add_log, msg))
+            elif not kinship_path:
+                _emit(add_log, "[LMM] Kinship: FaST-LMM standardised genotypes, "
+                               "leave-one-chromosome-out.")
             if kinship_path:
                 if not os.path.isfile(kinship_path):
                     raise FileNotFoundError(f"Kinship file not found: {kinship_path}")

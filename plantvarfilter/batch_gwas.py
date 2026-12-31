@@ -47,7 +47,7 @@ def run_batch_gwas_for_all_traits(
     gwas, helper, bed_path, pheno_path, cov_path, algorithm, out_dir,
     log_fn, nr_jobs=-1, gb_goal=0, train_size=0.7, estimators=200, model_nr=1,
     max_depth=3, aggregation_method="sum", snp_limit=None,
-    alpha=1.0, kinship_path=None,
+    alpha=1.0, kinship_path=None, kinship_method="vanraden",
 ):
     """Run single-trait GWAS for every trait column of a multi-trait table.
 
@@ -79,6 +79,16 @@ def run_batch_gwas_for_all_traits(
     bed = Bed(str(bed_path), count_A1=False, chrom_map=chrom_mapping)
 
     cov = Pheno(str(cov_path)) if cov_path else None
+
+    # FaST-LMM: compute the default VanRaden kinship once for all traits.
+    if method == "FaST-LMM" and not kinship_path:
+        from plantvarfilter.gwas_pipeline import normalize_kinship_method
+        if normalize_kinship_method(kinship_method) == "vanraden":
+            from plantvarfilter.population_structure import vanraden_grm
+            kinship_path = os.path.join(out_dir, "kinship_vanraden.npy")
+            log_fn("[Batch-GWAS] Computing VanRaden kinship once for all traits.")
+            vanraden_grm(bed_path[:-4] if bed_path.endswith(".bed") else bed_path,
+                         kinship_path, chrom_mapping=chrom_mapping, log=log_fn)
     test_size = 1.0 - float(train_size)
     plot_algo = "PLINK2 GLM" if method == "GLM-PLINK2" else method
 
@@ -123,7 +133,7 @@ def run_batch_gwas_for_all_traits(
                     gwas_df, df_plot = gwas.run_gwas_lmm(
                         bed_fixed, pheno_i, chrom_mapping, log_fn,
                         res_csv, method, bed_path, cov, gb_goal,
-                        kinship_path=kinship_path,
+                        kinship_path=kinship_path, kinship_method=kinship_method,
                     )
                 elif method == "FarmCPU":
                     from plantvarfilter.farmcpu import run_farmcpu_bed

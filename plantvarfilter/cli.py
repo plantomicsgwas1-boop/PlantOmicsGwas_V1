@@ -623,6 +623,7 @@ def cmd_gwas(args: argparse.Namespace) -> int:
             cov_file=_abspath(args.cov),
             gb_goal=args.gb_goal,
             kinship_path=_abspath(args.kinship),
+            kinship_method=args.kinship_method,
         )
 
     elif algo == "FarmCPU":
@@ -710,6 +711,15 @@ def cmd_gwas(args: argparse.Namespace) -> int:
     return _exit_ok(f"GWAS ({algo}) complete.")
 
 
+def _add_kinship_method_arg(p):
+    p.add_argument("--kinship-method", choices=["vanraden", "loco", "fastlmm"], default="vanraden",
+                   help="FaST-LMM kinship when --kinship is not given. 'vanraden' "
+                        "(default): VanRaden (2008) method 1, one genome-wide matrix "
+                        "(kinship_vanraden.npy is written next to the results). "
+                        "'loco': FaST-LMM standardised-genotype kinship with "
+                        "leave-one-chromosome-out ('fastlmm' is the same).")
+
+
 def _add_peak_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("loci and candidate genes")
     g.add_argument("--clump-p1", type=float, default=None,
@@ -750,11 +760,7 @@ def _parser_gwas(sp: argparse._SubParsersAction) -> None:
                    help="GTF/GFF3 (gz ok): clump into loci and list candidate genes "
                         "(gwas_loci.csv, gwas_locus_genes.csv). Implies --peaks.")
     _add_peak_args(p)
-    p.add_argument("--kinship-method", choices=["fastlmm", "vanraden"], default="fastlmm",
-                   help="FaST-LMM kinship when --kinship is not given. 'fastlmm' "
-                        "(default): standardised-genotype kinship with "
-                        "leave-one-chromosome-out. 'vanraden': VanRaden (2008) "
-                        "method 1 GRM, one genome-wide matrix.")
+    _add_kinship_method_arg(p)
     p.add_argument("--gb-goal", type=float, default=0,
                    help="RAM target in GB for reading genotypes in blocks "
                         "(FaST-LMM, linear regression). 0 = default: FaST-LMM "
@@ -822,6 +828,7 @@ def cmd_batch_gwas(args: argparse.Namespace) -> int:
         snp_limit=args.snp_limit,
         alpha=args.alpha,
         kinship_path=_abspath(args.kinship),
+        kinship_method=args.kinship_method,
     )
     _dump_json(summary)
     return _exit_ok("Batch GWAS complete.")
@@ -849,6 +856,7 @@ def _parser_batch_gwas(sp: argparse._SubParsersAction) -> None:
     p.add_argument("--alpha",      type=float, default=1.0, help="Ridge alpha.")
     p.add_argument("--kinship",    default=None,
                    help="Pre-computed kinship matrix (FaST-LMM only).")
+    _add_kinship_method_arg(p)
     p.add_argument("--aggregation", default="sum",
                    choices=["sum", "mean", "median", "max", "min"])
     p.add_argument("--snp-limit", type=int, default=None,

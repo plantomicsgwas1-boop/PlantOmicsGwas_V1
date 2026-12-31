@@ -10,6 +10,10 @@ from cyvcf2 import VCF
 
 
 ENCODINGS = ("allele", "dosage", "site")
+
+# Genotype quality thresholds, the same as for the linear-reference VCF filter.
+DEFAULT_MIN_DP = 5
+DEFAULT_MIN_GQ = 20
 SKIPPED_ALLELES = {"*", "<*>", "<NON_REF>", "."}
 
 
@@ -47,6 +51,13 @@ class VariantPAVBuilder:
     variant class (SNP, MNP, INDEL or SV, with the SV type), so that SNPs,
     indels and structural variants can be analysed and reported separately.
     Spanning-deletion (``*``) and gVCF placeholder alleles are not markers.
+
+    Genotype quality: a genotype with FORMAT/DP below ``min_dp`` or FORMAT/GQ
+    below ``min_gq`` is treated as missing (the site is kept), as in the
+    linear-reference VCF filter. Graph genotypers such as ``vg call`` report
+    genotypes even for samples without reads at a site, so this matters for
+    graph-derived VCFs. A tag absent from the VCF is not used; ``None`` or 0
+    switches a check off.
     """
 
     def __init__(
@@ -56,6 +67,8 @@ class VariantPAVBuilder:
         encoding: str = "allele",
         sv_min_length: int = 50,
         max_allele_label: int = 10,
+        min_dp: Optional[float] = DEFAULT_MIN_DP,
+        min_gq: Optional[float] = DEFAULT_MIN_GQ,
     ):
         if not vcf_path:
             raise ValueError("vcf_path must not be empty.")
@@ -80,11 +93,55 @@ class VariantPAVBuilder:
             raise ValueError("sv_min_length must be >= 1.")
 
         self.max_allele_label = int(max_allele_label)
+        self.min_dp = self._threshold(min_dp, "min_dp")
+        self.min_gq = self._threshold(min_gq, "min_gq")
+        self.masked_genotypes_ = 0
         self.annotation_: Optional[pd.DataFrame] = None
 
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _threshold(value, name: str) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a number or None.") from exc
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0.")
+        return value or None
+
+    @staticmethod
+    def _format_values(var, tag: str) -> Optional[np.ndarray]:
+        """One value per sample for a FORMAT tag, or None if the tag is absent."""
+        try:
+            values = var.format(tag)
+        except Exception:
+            return None
+        if values is None:
+            return None
+        values = np.asarray(values, dtype=float)
+        if values.ndim > 1:
+            values = values[:, 0]
+        return values
+
+    def _low_quality(self, var, n_samples: int) -> Optional[np.ndarray]:
+        """Samples whose genotype fails the DP or GQ threshold (None: no check)."""
+        failed = np.zeros(n_samples, dtype=bool)
+        checked = False
+        for tag, limit in (("DP", self.min_dp), ("GQ", self.min_gq)):
+            if limit is None:
+                continue
+            values = self._format_values(var, tag)
+            if values is None or values.shape[0] != n_samples:
+                continue
+            checked = True
+            # cyvcf2 reports missing integer values as large negative numbers
+            failed |= np.isfinite(values) & (values >= 0) & (values < limit)
+        return failed if checked else None
 
     def _validate_input(self) -> None:
         path = Path(self.vcf_path)
@@ -221,8 +278,14 @@ class VariantPAVBuilder:
                         f"genotypes={gt.shape[0]}"
                     )
 
-                alleles = gt[:, :-1]  # last column is the phase flag
+                alleles = gt[:, :-1].copy()  # last column is the phase flag
                 processed += 1
+
+                failed = self._low_quality(var, len(samples))
+                if failed is not None and failed.any():
+                    called = alleles != -2
+                    alleles[failed] = np.where(called[failed], -1, -2)
+                    self.masked_genotypes_ += int(failed.sum())
 
                 ref = str(var.REF)
                 alts = [str(a) for a in (var.ALT or [])]

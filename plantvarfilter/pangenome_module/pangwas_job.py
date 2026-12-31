@@ -42,6 +42,8 @@ def run_pangwas_job(
     n_pcs=0,
     out_dir=".",
     log=print,
+    min_dp=None,
+    min_gq=None,
 ):
     """The panGWAS run behind the GUI page (no GUI calls; testable)."""
     from pathlib import Path
@@ -61,9 +63,16 @@ def run_pangwas_job(
     variant = annotation = gene = None
     if vcf_path:
         log(f"[panGWAS] Building variant matrix ({encoding} coding)...")
-        variant, annotation = VariantPAVBuilder(
+        from plantvarfilter.pangenome_module.vcf_pav_builder import DEFAULT_MIN_DP, DEFAULT_MIN_GQ
+        builder = VariantPAVBuilder(
             vcf_path=vcf_path, max_variants=max_variants, encoding=encoding,
-        ).build()
+            min_dp=DEFAULT_MIN_DP if min_dp is None else min_dp,
+            min_gq=DEFAULT_MIN_GQ if min_gq is None else min_gq,
+        )
+        variant, annotation = builder.build()
+        if builder.masked_genotypes_:
+            log(f"[panGWAS] {builder.masked_genotypes_:,} genotypes with DP < {builder.min_dp} "
+                f"or GQ < {builder.min_gq} treated as missing.")
     if orthogroups_path:
         log("[panGWAS] Building gene presence/absence from orthogroups...")
         gene = OrthogroupPAVBuilder(orthogroups_path).build()
