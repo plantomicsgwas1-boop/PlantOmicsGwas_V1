@@ -5,7 +5,7 @@
 [![PyPI](https://img.shields.io/pypi/v/plantomicsgwas)](https://pypi.org/project/PlantOmicsGwas/)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://pypi.org/project/PlantOmicsGwas/)
 [![Tests](https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/actions/workflows/tests.yml/badge.svg)](https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/actions/workflows/tests.yml)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/blob/master/LICENSE)
 [![Documentation](https://img.shields.io/badge/docs-online-brightgreen)](https://plantomicsgwas1-boop.github.io/PlantOmicsGwas_V1/)
 
 PlantOmicsGWAS is a Python package that runs a complete plant GWAS study with one tool: read quality control, alignment, joint variant calling, VCF filtering, population structure, association, loci and candidate genes, and genomic prediction. A pangenome module analyses graph-derived variants (SNPs, indels and structural variants) and gene presence/absence in one model. The same analysis engine is used from a command line, a graphical interface and a Compute Engine that runs YAML workflows locally or on SLURM, PBS and LSF.
@@ -54,7 +54,7 @@ plantomicsgwas-compute submit --config config.yaml
 plantomicsgwas-gui
 ```
 
-A complete example from simulated reads to GWAS and prediction is in [`examples/e2e`](examples/e2e) and walked through in the [quick start](https://plantomicsgwas1-boop.github.io/PlantOmicsGwas_V1/quickstart/).
+A complete example from simulated reads to GWAS and prediction is in [`examples/e2e`](https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/tree/master/examples/e2e) and walked through in the [quick start](https://plantomicsgwas1-boop.github.io/PlantOmicsGwas_V1/quickstart/).
 
 ## Documentation
 
@@ -82,4 +82,4 @@ Questions and bug reports: [GitHub issues](https://github.com/plantomicsgwas1-bo
 
 ## License
 
-GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
+GNU General Public License v3.0 or later ([LICENSE](https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1/blob/master/LICENSE)).

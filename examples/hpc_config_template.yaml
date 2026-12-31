@@ -38,7 +38,7 @@ tools:
   aligner: bowtie2
   variant_caller: bcftools
   gwas_method: fastlmm
-  prediction_model: random_forest
+  prediction_model: GBLUP
 
 steps:
   reference_indexing: true
@@ -52,7 +52,6 @@ steps:
   gwas: true
   batch_gwas: false
   genomic_prediction: false
-  ai_gwas_model: false
   ld_analysis: false
   pav_matrix: false
   vcf_pav: false
@@ -73,15 +72,11 @@ batch_gwas:
   parallel_traits: true
 
 genomic_prediction:
-  model: random_forest
+  model: GBLUP
   test_size: 0.2
   random_state: 42
   cv_folds: 5
 
-ai_gwas_model:
-  enabled: true
-  model_config:
-  top_snps: 100
 
 ld_analysis:
   window_size: 100000
@@ -127,8 +122,8 @@ pangenome:
 
   # Marker QC and multiple testing
   max_marker_missingness: 0.2
-  min_presence_count: 2
-  min_absence_count: 2
+  min_presence_count: 5
+  min_absence_count: 5
   alpha: 0.05
 
 plots:
@@ -150,7 +145,14 @@ hpc:
   memory: 128G
   time: "48:00:00"
 
-  conda_env: plantomicsgwas-hpc
+  # Software environment for the job: a conda environment created with
+  # install_plantomicsgwas.sh / environment.yml ...
+  conda_env: plantomicsgwas
+  # ... or an Apptainer/Singularity image built from apptainer.def
+  # (takes precedence over conda_env when set).
+  container:
+  container_runtime: apptainer      # apptainer | singularity
+  container_bind: []                # extra paths to mount, e.g. [/scratch]
 
   account:
   email:

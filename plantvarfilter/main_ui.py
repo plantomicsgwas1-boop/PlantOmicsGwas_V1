@@ -3293,6 +3293,10 @@ class GWASApp:
                 )
                 return
 
+            # Empty cells, NA, nan and -9 become missing for every method.
+            from plantvarfilter.gwas_pipeline import clean_phenotype_file
+            pheno_path = clean_phenotype_file(pheno_path)
+
             self._set_workspace_dir(
                 os.path.dirname(
                     bed_path
@@ -3912,6 +3916,10 @@ class GWASApp:
                 )
                 return
 
+            # Empty cells, NA, nan and -9 become missing for every method.
+            from plantvarfilter.gwas_pipeline import clean_phenotype_file
+            pheno_path = clean_phenotype_file(pheno_path)
+
             self._set_workspace_dir(
                 os.path.dirname(
                     bed_path
@@ -4186,6 +4194,10 @@ class GWASApp:
                     error=True,
                 )
                 return
+
+            # Empty cells, NA, nan and -9 become missing for every method.
+            from plantvarfilter.gwas_pipeline import clean_phenotype_file
+            pheno_path = clean_phenotype_file(pheno_path)
 
             self._set_workspace_dir(
                 os.path.dirname(

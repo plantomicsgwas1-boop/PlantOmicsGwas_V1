@@ -41,8 +41,9 @@ The graphical interface does not open
     of the `.fam` file (or the sample names in the VCF header).
 
 Results look strange, or a trait seems to have extreme values
-:   Check how missing values are written. For GWAS and prediction, use `NA`
-    or an empty cell, **not `-9`** ([details](guide/gwas.md#the-phenotype-table)).
+:   Open `phenotype_used.tsv` in the output folder: it is the table the analysis
+    actually used, with every missing value shown as `nan`. Missing values may be
+    written as an empty cell, `NA` or `-9` ([details](guide/gwas.md#the-phenotype-table)).
     Also check for typing errors (a comma instead of a decimal point, units mixed up).
 
 "Phenotype column not found" / "Trait not found"

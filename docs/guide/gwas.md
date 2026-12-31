@@ -29,11 +29,9 @@ Acc003  Acc003  61.0
   genotype files (same spelling, same capital letters).
 - `FID` is a family ID. Plant panels have none, so repeat the sample name.
   You may also leave the `FID` column out and give only `IID` and the trait.
-- A missing value: leave the cell empty or write `NA`.
-
-!!! warning "Do not use -9 for missing values here"
-    Some programs use `-9` to mean "missing". In this table, `-9` is read as a
-    real measurement and would distort the results. Use `NA` or an empty cell.
+- A missing value: leave the cell empty, or write `NA` or `-9` (the PLINK code).
+  All three are treated as missing. The table actually used is saved as
+  `phenotype_used.tsv` in the output folder, so you can check it.
 
 One trait per file for `gwas`. For many traits at once, put them all in one
 table and use [`batch-gwas`](#many-traits-at-once).
