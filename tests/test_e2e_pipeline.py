@@ -193,6 +193,9 @@ def test_prediction_and_annotation_outputs(e2e_run):
 
     annotated = pd.read_csv(results / "annotation" / "gwas_annotated_annotated.csv")
     assert len(annotated) > 0
+    top = annotated.sort_values("PValue").iloc[0]
+    assert top["NearestGene"] == "GENE_CAUSAL"
+    assert top["DistanceToGene"] == 0
 
     summary = pd.read_csv(results / "fastq_qc" / "fastq_qc_summary.tsv", sep="\t")
     assert len(summary) == N_SAMPLES

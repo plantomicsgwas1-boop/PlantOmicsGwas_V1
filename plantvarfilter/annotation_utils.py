@@ -8,6 +8,8 @@ from typing import Dict, Tuple, Optional
 import numpy as np
 import pandas as pd
 
+from plantvarfilter.peaks import normalize_chrom
+
 
 class Annotator:
     """
@@ -34,14 +36,14 @@ class Annotator:
     @staticmethod
     def _normalize_chrom(chrom: str) -> str:
         """
-        Strip a leading 'chr'/'Chr'/'CHR' prefix if present. Used consistently
-        on BOTH the annotation (GTF/GFF) chromosome names and the query
-        (GWAS results) chromosome names, so the two sides are guaranteed to
-        use the same representation before matching. Names where 'chr' is
-        not a true prefix (e.g. PanSN-style 'VHP#1#chr01') are correctly
-        left untouched, since there is no 'chr' prefix to remove there.
+        One chromosome name for the annotation (GTF/GFF) and the GWAS table,
+        so the two sides match: 'chr1', 'Chr01', '1' and '1.0' (a number read
+        back from a results table) all become '1'. Other names lose a leading
+        'chr' and are compared case-insensitively; PanSN-style names such as
+        'VHP#1#chr01' have no 'chr' prefix and are kept whole. Same rule as
+        ``peaks.normalize_chrom``.
         """
-        return re.sub(r"^chr", "", str(chrom), flags=re.IGNORECASE)
+        return normalize_chrom(chrom)
 
     @staticmethod
     def _parse_attrs(attr: str) -> Dict[str, str]:

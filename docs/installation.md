@@ -107,7 +107,7 @@ That is all most users need. Optional choices, only if you need them:
 |---|---|
 | give the environment another name (e.g. a second copy) | `bash install_plantomicsgwas.sh myname` |
 | run the install inside a batch job, with no interactive window at the end | `bash install_plantomicsgwas.sh --no-shell` |
-| install one exact version, e.g. the version used in a paper | `PLANTOMICSGWAS_SPEC="plantomicsgwas[pangenome]==1.3.0" bash install_plantomicsgwas.sh` |
+| install one exact version, e.g. the version used in a paper | `PLANTOMICSGWAS_SPEC="plantomicsgwas[pangenome]==1.3.1" bash install_plantomicsgwas.sh` |
 
 Then, in every new terminal: `conda activate plantomicsgwas` (or your chosen name).
 
@@ -141,7 +141,7 @@ your **own computer**, use Docker if it is already installed.
 
     ```bash
     apptainer build plantomicsgwas.sif \
-        docker://ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.0
+        docker://ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.1
     ```
 
     Then put `apptainer exec plantomicsgwas.sif` in front of any command:
@@ -156,14 +156,14 @@ your **own computer**, use Docker if it is already installed.
 === "Docker (own computer)"
 
     ```bash
-    docker pull ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.0
+    docker pull ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.1
     docker run --rm -v "$PWD":/data -w /data \
-        ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.0 plantomicsgwas --help
+        ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.1 plantomicsgwas --help
     ```
 
     `-v "$PWD":/data` lets the container see the folder you are in.
 
-The number at the end (`1.3.0`) is the version. Keep the same number to get
+The number at the end (`1.3.1`) is the version. Keep the same number to get
 exactly the same results later. To run whole workflows on a cluster with the
 container, see [HPC and Compute Engine](guide/hpc.md).
 

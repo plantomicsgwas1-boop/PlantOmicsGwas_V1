@@ -4,17 +4,17 @@
 # Same tools as environment.yml; the package is installed from this source
 # tree (environment-dev.yml), so the image matches the commit it is built from.
 #
-#   docker build -t plantomicsgwas:1.3.0 .
-#   docker run --rm -v "$PWD":/data -w /data plantomicsgwas:1.3.0 plantomicsgwas --help
-#   docker run --rm plantomicsgwas:1.3.0 python -m pytest /opt/plantomicsgwas/tests -q
+#   docker build -t plantomicsgwas:1.3.1 .
+#   docker run --rm -v "$PWD":/data -w /data plantomicsgwas:1.3.1 plantomicsgwas --help
+#   docker run --rm plantomicsgwas:1.3.1 python -m pytest /opt/plantomicsgwas/tests -q
 #
 # For HPC clusters (Apptainer/Singularity), see apptainer.def or convert
-# this image:  apptainer build plantomicsgwas.sif docker-daemon://plantomicsgwas:1.3.0
+# this image:  apptainer build plantomicsgwas.sif docker-daemon://plantomicsgwas:1.3.1
 
 FROM mambaorg/micromamba:2.0.5
 
 LABEL org.opencontainers.image.title="PlantOmicsGWAS" \
-      org.opencontainers.image.version="1.3.0" \
+      org.opencontainers.image.version="1.3.1" \
       org.opencontainers.image.source="https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 

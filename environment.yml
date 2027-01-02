@@ -41,4 +41,4 @@ dependencies:
 
   # Python package from PyPI with the pangenome extra (cyvcf2).
   - pip:
-      - plantomicsgwas[pangenome]==1.3.0
+      - plantomicsgwas[pangenome]==1.3.1
