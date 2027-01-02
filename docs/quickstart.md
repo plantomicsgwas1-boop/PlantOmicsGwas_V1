@@ -8,6 +8,13 @@ laptop with 2 threads and 4 GB of memory.
 You need a working [installation](installation.md) and a copy of the
 repository's `examples/e2e` folder.
 
+<video src="../assets/quickstart_demo.mp4" autoplay loop muted playsinline controls style="width:100%;border-radius:8px"></video>
+
+*The whole example on a laptop. Terminal: real output of PlantOmicsGWAS 1.3.1,
+with the longer steps sped up; the top hit is the simulated causal SNP at
+chr1:30000, inside the simulated causal gene. The Manhattan plot on the right
+uses simulated data, for illustration.*
+
 ## 1. Make the data
 
 ```bash
