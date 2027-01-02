@@ -6,7 +6,7 @@
 #   apptainer build plantomicsgwas.sif apptainer.def
 #
 # Without the source code, convert the published image instead:
-#   apptainer build plantomicsgwas.sif docker://ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.0
+#   apptainer build plantomicsgwas.sif docker://ghcr.io/plantomicsgwas1-boop/plantomicsgwas:1.3.1
 #
 # Run:
 #   apptainer exec plantomicsgwas.sif plantomicsgwas --help
@@ -21,7 +21,7 @@ From: mambaorg/micromamba:2.0.5
 
 %labels
     Title PlantOmicsGWAS
-    Version 1.3.0
+    Version 1.3.1
     Source https://github.com/plantomicsgwas1-boop/PlantOmicsGwas_V1
     License GPL-3.0-or-later
 
