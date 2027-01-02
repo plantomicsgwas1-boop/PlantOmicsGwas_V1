@@ -47,6 +47,12 @@ jobs:
           environment-file: environment-dev.yml
           cache-environment: true
 
+      # The cached environment is keyed on environment-dev.yml only, so it can
+      # hold an older install of this package. Reinstall the checkout so the
+      # version and any new dependency from pyproject.toml are current.
+      - name: Install this checkout
+        run: python -m pip install -e ".[pangenome,dev]"
+
       - name: Check external tools
         run: |
           python - <<'PY'
